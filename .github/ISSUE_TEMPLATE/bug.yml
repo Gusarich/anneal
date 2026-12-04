@@ -1,0 +1,64 @@
+name: Bug
+description: Report something in Anneal that does not work.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe what you saw and what you expected. Add screenshots if they help.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: List the steps that make the problem happen.
+      placeholder: |
+        1. Open a new world.
+        2. Fly north for one minute.
+    validations:
+      required: true
+  - type: input
+    id: anneal-version
+    attributes:
+      label: Anneal version
+      placeholder: 0.1.0+mc26.3
+    validations:
+      required: true
+  - type: input
+    id: minecraft-version
+    attributes:
+      label: Minecraft version
+      placeholder: "26.3"
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac model and chip
+      placeholder: MacBook Air 13-inch, M4
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS version
+      placeholder: "27.0"
+    validations:
+      required: true
+  - type: textarea
+    id: other-mods
+    attributes:
+      label: Other mods
+      description: List your other mods and their versions. Write None if you use no other mods.
+    validations:
+      required: true
+  - type: input
+    id: report-id
+    attributes:
+      label: Report ID
+      description: Optional. Send Report in Anneal Settings sends a report to the developer and shows its ID.
+      placeholder: AN-XXXX-XXXX
+    validations:
+      required: false

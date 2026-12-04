@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "anneal",
+  "version": "${version}",
+  "name": "Anneal",
+  "description": "A performance mod for Minecraft on Apple silicon Macs.",
+  "authors": [
+    "Gusarich"
+  ],
+  "contact": {
+    "homepage": "https://annealmc.com",
+    "sources": "https://github.com/Gusarich/anneal",
+    "issues": "https://github.com/Gusarich/anneal/issues"
+  },
+  "license": "MIT",
+  "icon": "${icon}",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.anneal.client.AnnealClient"
+    ],
+    "preLaunch": [
+      "dev.anneal.client.AnnealPreLaunch"
+    ],
+    "modmenu": [
+      "dev.anneal.client.ui.ModMenuIntegration"
+    ]
+  },
+  "mixins": [
+    "anneal.client.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.5",
+    "minecraft": "26.3",
+    "java": ">=25",
+    "fabric-api": ">=0.161.0+26.3"
+  },
+  "suggests": {
+    "modmenu": "*"
+  },
+  "custom": {
+    "modmenu": {
+      "update_checker": true
+    }
+  }
+}

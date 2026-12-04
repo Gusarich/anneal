@@ -1,0 +1,303 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version "${loom_version}"
+}
+
+loom {
+    splitEnvironmentSourceSets()
+    mods {
+        anneal {
+            sourceSet sourceSets.main
+            sourceSet sourceSets.client
+        }
+    }
+}
+
+// Version: stable 0.1.0+mc26.3, preview 0.1.0-preview.1+mc26.3, CI 0.1.0-ci.57+mc26.3.<commit>,
+// local 0.1.0-local+mc26.3.<commit>. CI and releases pass the whole string (-PannealVersion=..., or ANNEAL_CI_VERSION
+// from the CI runner); anything else is a local build. Stable builds get the blue steel icon, the rest soul fire.
+def annealVersion = (findProperty('annealVersion') ?: System.getenv('ANNEAL_CI_VERSION') ?: '').toString()
+if (!annealVersion) {
+    def commit = providers.exec { commandLine 'git', 'rev-parse', '--short=7', 'HEAD'; ignoreExitValue = true }.standardOutput.asText.get().trim()
+    annealVersion = "${project.mod_version}-local+mc${project.minecraft_version}${commit ? '.' + commit : ''}"
+}
+if (!(annealVersion ==~ /\d+\.\d+\.\d+(-(preview\.\d+|ci\.\d+|local))?\+mc\d+(\.\d+)*(\.[0-9a-f]{7})?/))
+    throw new GradleException("Anneal version '${annealVersion}' has the wrong format")
+version = annealVersion
+ext.annealIcon = annealVersion.substring(0, annealVersion.indexOf('+')).contains('-') ? 'preview' : 'stable'
+// Tooling is a build property, not something a player can enable with a file
+// or JVM argument. A public preview is a player build.
+def developmentBuild = annealVersion.contains('-ci.') || annealVersion.contains('-local+')
+def profileSource = layout.buildDirectory.dir('generated/build-profile')
+tasks.register('generateBuildProfile') {
+    inputs.property 'development', developmentBuild
+    outputs.dir profileSource
+    doLast {
+        def target = profileSource.get().file('dev/anneal/BuildProfile.java').asFile
+        target.parentFile.mkdirs()
+        target.text = "package dev.anneal;\npublic final class BuildProfile {\n" +
+            "    public static final boolean DEVELOPMENT = " + developmentBuild + ";\n" +
+            "    private BuildProfile() {}\n}\n"
+    }
+}
+sourceSets.main.java.srcDir profileSource
+tasks.named('compileJava') { dependsOn 'generateBuildProfile' }
+
+
+// The Mod Menu API types Anneal uses, as compile-only stand-ins (src/modmenu-stubs): no extra repository, nothing packaged.
+sourceSets {
+    modmenuStubs {
+        java.srcDir 'src/modmenu-stubs/java'
+    }
+}
+configurations {
+    modmenuStubsCompileClasspath.extendsFrom clientCompileClasspath
+}
+sourceSets.client.compileClasspath += sourceSets.modmenuStubs.output
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+}
+
+def developerMixins = [
+    'DevelopmentMinecraftMixin', 'DevelopmentGameRendererMixin', 'DevelopmentLevelRendererMixin', 'DevelopmentSectionDispatcherMixin',
+    'DevelopmentSectionRecordsMixin', 'CompiledMeshMixin',
+    'SectionTaskAccessor', 'TerrainAtlasAccessor', 'OptionsPresetAccessor',
+    'OcclusionGraphAccessor', 'OcclusionStateAccessor',
+    'CameraScenarioMixin', 'FramerateLimiterMixin', 'BenchmarkWindowMixin', 'BenchmarkServerMixin',
+    'BenchmarkCrystalMixin', 'BenchmarkBookMixin', 'CommonOffscreenMixin',
+    'VerifyLightMixin', 'VerifyAtlasAnimationMixin', 'VerifyAtlasAccessor', 'VerifyGlintMixin',
+    'PlayLoopMixin', 'PlayMouseMixin', 'PlayExtractMixin', 'PlayLevelRenderMixin', 'PlayGuiMixin',
+    'PlayGuiRendererMixin', 'PlayScreenOpenMixin', 'DevelopmentScreenNarrationMixin', 'PlayEventsMixin'
+]
+def playerPlayClasses = ['FrameWindowStats', 'ScreenOpen', 'DisplayPathGuard', 'DisplayGuardLifecycle', 'OwnedProcessOutput']
+processResources {
+    def modVersion = project.version
+    def modIcon = "assets/anneal/icons/${annealIcon}.png"
+    inputs.property 'version', modVersion
+    inputs.property 'icon', modIcon
+    inputs.property 'development', developmentBuild
+    filesMatching('fabric.mod.json') {
+        expand version: modVersion, icon: modIcon
+    }
+    def descriptor = layout.buildDirectory.file('resources/main/fabric.mod.json').get().asFile
+    if (!developmentBuild) doLast {
+        def value = new groovy.json.JsonSlurper().parse(descriptor)
+        value.entrypoints.remove('preLaunch')
+        descriptor.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(value)) + '\n'
+    }
+}
+
+tasks.named('processClientResources') {
+    inputs.property 'development', developmentBuild
+    if (!developmentBuild) {
+        filesMatching('anneal.client.mixins.json') {
+            filter { line -> developerMixins.any { line.contains('"' + it + '"') } ? null : line }
+        }
+    }
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+        vendor = JvmVendorSpec.ADOPTIUM
+    }
+    withSourcesJar()
+}
+
+tasks.named('sourcesJar') { dependsOn 'generateBuildProfile' }
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 25
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+tasks.named('jar') {
+    from('LICENSE')
+    exclude 'anneal-build.json'
+    if (!developmentBuild) {
+        exclude 'dev/anneal/client/development/**', 'dev/anneal/client/bench/**'
+        exclude 'dev/anneal/client/AnnealPreLaunch*', 'dev/anneal/client/metal/MetalOptionKeys*'
+        exclude 'dev/anneal/client/ui/UiTest*', 'dev/anneal/client/config/LiveSwitches*'
+        exclude 'dev/anneal/client/metal/ShaderDiagnostics*', 'dev/anneal/client/support/StopFile*'
+        developerMixins.each { exclude 'dev/anneal/client/mixin/' + it + '*' }
+        exclude { entry ->
+            if (!entry.path.startsWith('dev/anneal/client/play/')) return false
+            def base = entry.name.replaceFirst(/\.class$/, '').split(/\$/)[0]
+            return !playerPlayClasses.contains(base)
+        }
+    }
+    // Fabric Loom writes Fabric-Loom-Client-Only-Entries in filesystem traversal order and includes excluded dev names.
+    // Normalize MANIFEST.MF (sorted keys, sorted existing client entries) and archive timestamps/order for cross-machine reproducibility.
+    doLast {
+        def archive = archiveFile.get().asFile
+        def temp = new File(archive.parentFile, archive.name + '.repro.tmp')
+        def fixedTime = java.time.LocalDateTime.of(1980, 2, 1, 0, 0)
+        new java.util.zip.ZipFile(archive).withCloseable { zip ->
+            def allEntries = zip.entries().toList()
+            def present = allEntries.collect { it.name } as Set
+            def manifestEntry = zip.getEntry('META-INF/MANIFEST.MF')
+            byte[] normalizedManifest = null
+            if (manifestEntry != null) {
+                def mf = new java.util.jar.Manifest(zip.getInputStream(manifestEntry))
+                def attrs = new java.util.TreeMap<String, String>()
+                mf.mainAttributes.each { k, v ->
+                    def key = k.toString()
+                    def val = v.toString()
+                    if (key == 'Fabric-Loom-Client-Only-Entries') {
+                        val = val.split(';').findAll { it && present.contains(it) }.unique().sort().join(';')
+                    }
+                    attrs[key] = val
+                }
+                def out = new ByteArrayOutputStream()
+                def writeLine = { String k, String v ->
+                    def bytes = (k + ': ' + v).getBytes('UTF-8')
+                    int pos = 0, limit = 70
+                    while (pos < bytes.length) {
+                        if (pos > 0) out.write(' '.bytes)
+                        int end = Math.min(bytes.length, pos + limit)
+                        while (end < bytes.length && (bytes[end] & 0xC0) == 0x80) end--
+                        out.write(bytes, pos, end - pos)
+                        out.write('\r\n'.bytes)
+                        pos = end
+                        limit = 69
+                    }
+                }
+                def ver = attrs.remove('Manifest-Version') ?: '1.0'
+                writeLine('Manifest-Version', ver)
+                attrs.each { k, v -> writeLine(k, v) }
+                out.write('\r\n'.bytes)
+                normalizedManifest = out.toByteArray()
+            }
+            def ordered = allEntries.sort { a, b ->
+                def rank = { String n -> n == 'META-INF/' ? 0 : (n == 'META-INF/MANIFEST.MF' ? 1 : 2) }
+                rank(a.name) <=> rank(b.name) ?: a.name <=> b.name
+            }
+            new java.util.zip.ZipOutputStream(new FileOutputStream(temp)).withCloseable { zos ->
+                ordered.each { src ->
+                    def dst = new java.util.zip.ZipEntry(src.name)
+                    dst.setTimeLocal(fixedTime)
+                    zos.putNextEntry(dst)
+                    if (src.name == 'META-INF/MANIFEST.MF' && normalizedManifest != null) {
+                        zos.write(normalizedManifest)
+                    } else if (!src.isDirectory()) {
+                        zip.getInputStream(src).withCloseable { it.transferTo(zos) }
+                    }
+                    zos.closeEntry()
+                }
+            }
+        }
+        java.nio.file.Files.move(temp.toPath(), archive.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+// JNI headers come from the toolchain's JDK.
+def jdk = javaToolchains.launcherFor(java.toolchain).map { it.metadata.installationPath.asFile.absolutePath }
+def jni = { -> ["-I${jdk.get()}/include", "-I${jdk.get()}/include/darwin"] }
+def frameworks = { List<String> names -> names.collectMany { ['-framework', it] } }
+
+// The Metal library. Source paths in the object are relative, the debug map has no times, the debug symbols go to a
+// dSYM, and the packed library keeps no debug map, so the same sources give the same bytes in any folder.
+def root = layout.projectDirectory.asFile.canonicalPath
+def metalObject = layout.buildDirectory.file('native/anneal_metal.o')
+def metalLinked = layout.buildDirectory.file('native/libanneal_metal.dylib')
+def metalSymbols = layout.buildDirectory.dir('native/libanneal_metal.dylib.dSYM')
+def metalLibrary = layout.buildDirectory.file('generated/metal/native/macos-aarch64/libanneal_metal.dylib')
+
+// Bundle the private scene programs into the native library. File content is a
+// declared input, so shader changes always rebuild the library and provenance.
+def sceneShaderNames = ['shading.metal', 'live_scene.metal', 'feedback_alpha_guard.metal']
+def sceneShaderHeader = layout.buildDirectory.file('generated/scene/anneal_bundle_shaders.h')
+def sceneShaderFiles = sceneShaderNames.collect { file('native/terrain_engine/' + it) }
+tasks.register('embedSceneShaders') {
+    inputs.files sceneShaderFiles
+    outputs.file sceneShaderHeader
+    doLast {
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        def text = new StringBuilder('#pragma once\n#import <Foundation/Foundation.h>\n')
+        text.append('static NSString* annealBundledSceneShader(NSString* name){\n')
+        sceneShaderFiles.eachWithIndex { input, index ->
+            def name = input.name
+            def bytes = input.bytes
+            digest.update(name.getBytes('UTF-8')); digest.update((byte) 0); digest.update(bytes)
+            def code = new String(bytes, 'UTF-8')
+            def delimiter = 'ANNEAL_S' + index
+            if (code.contains(')' + delimiter + '"')) throw new GradleException('Scene shader delimiter collision')
+            text.append(' if([name isEqualToString:@"').append(name).append('"])return @R"')
+                .append(delimiter).append('(').append(code).append(')').append(delimiter).append('";\n')
+        }
+        text.append(' return nil;\n}\nstatic const char* annealBundledSceneShaderSha256="')
+            .append(digest.digest().encodeHex()).append('";\n')
+        def output = sceneShaderHeader.get().asFile
+        output.parentFile.mkdirs(); output.setText(text.toString(), 'UTF-8')
+    }
+}
+
+tasks.register('compileMetal', Exec) {
+    dependsOn 'embedSceneShaders'
+    inputs.file sceneShaderHeader
+    inputs.property 'development', developmentBuild
+    inputs.files fileTree('native') { include '*.h', '*.mm' }
+    outputs.file metalObject
+    def object = metalObject.get().asFile
+    doFirst { object.parentFile.mkdirs() }
+    commandLine(['xcrun', 'clang++', '-std=c++20', '-O2', '-g', '-fobjc-arc', '-mmacosx-version-min=15.0',
+        '-DANNEAL_DEVELOPMENT=' + (developmentBuild ? '1' : '0'),
+        '-Werror=unguarded-availability-new', '-fdebug-compilation-dir=.', "-ffile-prefix-map=${root}=.",
+        "-ffile-prefix-map=${jdk.get()}=jdk"] + jni() +
+        ['-I' + sceneShaderHeader.get().asFile.parent, '-c', 'native/anneal_metal.mm', '-o', object.absolutePath])
+}
+tasks.register('linkMetal', Exec) {
+    dependsOn 'compileMetal'
+    inputs.file metalObject
+    outputs.file metalLinked
+    environment 'ZERO_AR_DATE', '1'
+    commandLine(['xcrun', 'clang++', '-dynamiclib', '-fobjc-arc', '-fobjc-link-runtime', '-mmacosx-version-min=15.0',
+        '-install_name', '@rpath/libanneal_metal.dylib', "-Wl,-oso_prefix,${root}/"] +
+        frameworks(['Foundation', 'AppKit', 'Metal', 'QuartzCore', 'CoreGraphics', 'IOKit']) +
+        [metalObject.get().asFile.absolutePath, '-o', metalLinked.get().asFile.absolutePath])
+}
+tasks.register('metalSymbols', Exec) {
+    dependsOn 'linkMetal'
+    inputs.files metalObject, metalLinked
+    outputs.dir metalSymbols
+    def relative = { file -> layout.projectDirectory.asFile.toPath().relativize(file.toPath()).toString() }
+    commandLine 'xcrun', 'dsymutil', relative(metalLinked.get().asFile), '-o', relative(metalSymbols.get().asFile)
+}
+tasks.register('buildMetal', Exec) {
+    dependsOn 'linkMetal', 'metalSymbols'
+    inputs.file metalLinked
+    outputs.file metalLibrary
+    def library = metalLibrary.get().asFile
+    doFirst { library.parentFile.mkdirs() }
+    commandLine 'xcrun', 'strip', '-S', '-o', library.absolutePath, metalLinked.get().asFile.absolutePath
+}
+
+tasks.named('processClientResources') {
+    dependsOn 'buildMetal'
+    from layout.buildDirectory.dir('generated/metal')
+}
+tasks.named('sourcesJar') { from('native') { into 'native' } }
+
+tasks.register('buildProvenance') {
+    def sources = files(fileTree('src'), fileTree('native'), 'build.gradle', 'settings.gradle', 'gradle.properties')
+    def sourceRoot = layout.projectDirectory.asFile.toPath()
+    inputs.files sources
+    def output = layout.buildDirectory.file('generated/provenance/anneal-build.json')
+    outputs.file output
+    doLast {
+        def manifest = sources.files.findAll { it.isFile() }.sort { sourceRoot.relativize(it.toPath()).toString() }.collect { input ->
+            [path: sourceRoot.relativize(input.toPath()).toString(), sha256: java.security.MessageDigest.getInstance('SHA-256').digest(input.bytes).encodeHex().toString()]
+        }
+        output.get().asFile.parentFile.mkdirs()
+        output.get().asFile.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson([inputs: manifest]))
+    }
+}
+tasks.named('processResources') {
+    dependsOn 'buildProvenance'
+}

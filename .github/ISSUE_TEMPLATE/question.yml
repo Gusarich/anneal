@@ -1,0 +1,11 @@
+name: Question
+description: Ask how Anneal works or how to use it.
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Ask your question. Say what you already tried.
+    validations:
+      required: true
