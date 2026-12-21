@@ -2,8 +2,8 @@ package dev.anneal.client.metal;
 
 import dev.anneal.client.config.AnnealSettings;
 import dev.anneal.client.support.Notices;
+import dev.anneal.client.support.Texts;
 import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
@@ -16,8 +16,8 @@ public final class VsyncPolicy {
         MetalPresent.vsyncOff(off);
         if (!requested && !off) {
             Notices.warn("vsync-unavailable",
-                Component.translatable("anneal.vsync.unavailable.title").getString(),
-                Component.translatable("anneal.vsync.unavailable.body").getString());
+                Texts.get("anneal.vsync.unavailable.title"),
+                Texts.get("anneal.vsync.unavailable.body"));
         } else {
             Notices.dismiss("vsync-unavailable");
         }
@@ -34,8 +34,8 @@ public final class VsyncPolicy {
             if (display.get(1) == 0 || display.get(0) != 0) return;
         }
         Notices.warn("vsync-external",
-            Component.translatable("anneal.vsync.warning.title").getString(),
-            Component.translatable("anneal.vsync.warning.body").getString());
+            Texts.get("anneal.vsync.warning.title"),
+            Texts.get("anneal.vsync.warning.body"));
         settings.vsyncOffWarningShown = true;
         settings.save();
     }
