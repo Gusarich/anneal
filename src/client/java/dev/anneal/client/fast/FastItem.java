@@ -5,6 +5,7 @@ import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
+import net.minecraft.util.ARGB;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector3fc;
@@ -31,12 +32,13 @@ public final class FastItem {
         int overlayCoords = instance.overlayCoords();
         long p = builder.anneal$reserve(4);
         if (p == 0L) return false;
+        int baseColor = instance.getColor();
         int stride = layout.stride();
         Vector3f scratch = new Vector3f();
         for (int vertex = 0; vertex < 4; vertex++) {
             Vector3fc position = quad.position(vertex);
             long packedUv = quad.packedUV(vertex);
-            int vertexColor = instance.getColor(vertex);
+            int vertexColor = ARGB.scaleRGB(baseColor, instance.getBrightness(vertex));
             int light = instance.getLightCoordsWithEmission(vertex, lightEmission);
             Vector3f pos = matrix.transformPosition(position, scratch);
             float u = UVPair.unpackU(packedUv);

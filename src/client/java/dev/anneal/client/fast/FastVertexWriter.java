@@ -1,7 +1,6 @@
 package dev.anneal.client.fast;
 
 import net.minecraft.util.ARGB;
-import net.minecraft.util.Mth;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
@@ -52,7 +51,7 @@ public final class FastVertexWriter {
 
     /** {@code BufferBuilder.normalIntValue}. */
     public static byte normal(float c) {
-        return (byte) ((int) (Mth.clamp(c, -1.0F, 1.0F) * 127.0F) & 0xFF);
+        return (byte) ((int) (Math.clamp(c, -1.0F, 1.0F) * 127.0F) & 0xFF);
     }
 
     /** Element offsets for one vertex format (-1 when absent). */

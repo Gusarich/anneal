@@ -18,6 +18,8 @@ public final class NativeTerrainUpdates {
     private static final AtomicLong EPOCHS=new AtomicLong();
     private static volatile World world;
     private static long installedEpoch;
+    private static boolean hasInstalledExtendedColors;
+    private static boolean installedExtendedColors;
     private static ByteBuffer records;
 
     private static final class Slot {
@@ -72,6 +74,7 @@ public final class NativeTerrainUpdates {
         TerrainEngine.clearFallback();
         if(!ENABLED)return;
         world=null;
+        hasInstalledExtendedColors=false;
         // A leave gets its own epoch, invalidating late worker publications.
         if(MetalNative.loaded()){
             long retired=EPOCHS.incrementAndGet();
@@ -94,10 +97,23 @@ public final class NativeTerrainUpdates {
     private static void flushChecked(SectionRenderDispatcher dispatcher,long fadeMillis){
         if(!ENABLED||dispatcher==null||!MetalNative.loaded())return;
         World w=world;if(w==null)return;
+        boolean extended=TerrainCompatibility.extendedVertexColors();
+        if(hasInstalledExtendedColors&&installedExtendedColors!=extended){
+            World next=new World(w.slots.length);
+            for(int i=0;i<w.slots.length;i++){
+                Slot old=w.slots[i];
+                if(old==null)continue;
+                Slot fresh=new Slot(old.section);
+                next.slots[i]=fresh;
+                next.mark(fresh);
+            }
+            world=next;w=next;
+        }
         if(records==null)records=MemoryUtil.memAlloc(MAX_ROWS*ROW_LONGS*Long.BYTES);
         if(installedEpoch!=w.epoch){
             MetalNative.call(MetalNative.SCENE_RESET,w.epoch);installedEpoch=w.epoch;
         }
+        installedExtendedColors=extended;hasInstalledExtendedColors=true;
         int count=0,attempts=0,geometryRows=0;long bytes=0,address=MemoryUtil.memAddress(records);
         // Empty sections remove stale geometry. They need no upload budget.
         // Keep FIFO order, but drain clear-only batches in this frame. The slot
@@ -125,8 +141,7 @@ public final class NativeTerrainUpdates {
                     for(int layer=0;layer<2;layer++){
                         var kind=LAYERS[layer];var draw=mesh.getSectionDraw(kind);
                         if(draw==null||draw.indexCount()==0)continue;
-                        if(draw.hasCustomIndexBuffer()||draw.indexCount()%6!=0||
-                                !TerrainCompatibility.blockFormat(kind.pipeline(false).getVertexFormatBinding(0))){
+                        if(draw.hasCustomIndexBuffer()||draw.indexCount()%6!=0||!TerrainCompatibility.sectionLayerFormat(kind)){
                             throw new IllegalStateException("A mod changed the terrain vertex or index format");
                         }
                         var slice=dispatcher.getRenderSectionSlice(mesh,kind);
@@ -134,15 +149,27 @@ public final class NativeTerrainUpdates {
                         if(!(slice.vertexBuffer() instanceof MetalBuffer buffer)||buffer.isClosed()){
                             throw new IllegalStateException("Terrain geometry is not available to the Metal backend");
                         }
+                        long quads=(long)draw.indexCount()/6L;
+                        long faceBytes=quads*32L;
+                        long vertexBytes;
+                        boolean exactSize=mesh instanceof NativeTerrainMeshBytes;
+                        if(exactSize)vertexBytes=((NativeTerrainMeshBytes)mesh).anneal$vertexBytes(kind.ordinal());
+                        else if(dispatcher instanceof NativeTerrainAllocation alloc)vertexBytes=alloc.anneal$allocationBytes(mesh,kind);
+                        else vertexBytes=0L;
+                        if(vertexBytes<faceBytes+128L||vertexBytes>buffer.size()-slice.vertexBufferOffset()
+                                ||(exactSize&&(vertexBytes-faceBytes)%128L!=0)){
+                            throw new IllegalStateException("Terrain section vertex payload does not match 26.4.1 layout");
+                        }
                         put(row,6+layer*3,buffer.handle);put(row,7+layer*3,slice.vertexBufferOffset());
                         put(row,8+layer*3,draw.indexCount());
-                        rowBytes+=(long)draw.indexCount()/6*112;
+                        put(row,14+layer,vertexBytes);
+                        rowBytes+=vertexBytes;
                     }
                     if(!ready||slot.revision.get()!=revision){geometryRows++;w.mark(slot);continue;}
                     count++;bytes+=rowBytes;
                     if(rowBytes>0)geometryRows++;
                 }
-                MetalNative.call(MetalNative.SCENE_PUBLISH,address,count,net.minecraft.util.Util.getMillis(),fadeMillis,System.nanoTime(),0);
+                MetalNative.call(MetalNative.SCENE_PUBLISH,address,count,net.minecraft.util.Util.getMillis(),fadeMillis,System.nanoTime(),extended?1L:0L);
             } while(!drained&&count==MAX_ROWS&&attempts<attemptLimit&&geometryRows<MAX_ROWS&&bytes<BYTE_BUDGET);
         }finally{dispatcher.unlock();}
     }

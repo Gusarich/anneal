@@ -1166,7 +1166,7 @@ public final class GuidedTest {
 
     private static void sound(Minecraft mc, float pitch) {
         try {
-            mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.NOTE_BLOCK_PLING, pitch));
+            mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.NOTE_BLOCK_PLING, pitch, 0.25F));
         } catch (RuntimeException e) {
             AnnealClient.LOGGER.debug("Anneal test sound unavailable", e);
         }

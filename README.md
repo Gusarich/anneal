@@ -8,17 +8,17 @@ Downloads and install guides are at [annealmc.com](https://annealmc.com), and al
 
 ## Requirements
 
-- Minecraft Java Edition 26.3
+- Minecraft Java Edition 26.4.1 (and 26.3 on the `mc/26.3` branch)
 - Apple silicon Mac running macOS 15 or newer
 - Native arm64 Java 25
-- Fabric Loader 0.19.5 or newer
-- Fabric API 0.161.0+26.3 or newer
+- Fabric Loader 0.20.1 or newer
+- Fabric API 0.170.0+26.4.1 or newer
 
 M1 and M2 Macs render terrain through Anneal's Metal backend. The custom terrain engine requires Apple GPU family 9 or newer (M3 or newer, A18 Pro). On unsupported machines, Anneal disables itself and Minecraft runs with the vanilla renderer.
 
 ## Install and compatibility
 
-Install [Fabric Loader](https://fabricmc.net/use/installer/) and [Fabric API](https://modrinth.com/mod/fabric-api) for Minecraft 26.3, then drop the Anneal jar into your instance's `mods` folder.
+Install [Fabric Loader](https://fabricmc.net/use/installer/) and [Fabric API](https://modrinth.com/mod/fabric-api) for Minecraft 26.4.1, then drop the Anneal jar into your instance's `mods` folder.
 
 Anneal replaces Sodium, Metallum, mcopt, and CiderLight and cannot run alongside them. Iris shader packs are not supported yet.
 
@@ -29,10 +29,10 @@ Building the native Metal library requires an Apple silicon Mac, a full Xcode in
 Reproducible release builds use Java `25.0.4.1+1`, Xcode `27.1` (`27A9275`), macOS SDK `27.0`, and Apple Clang `21.0.0`. Set `JAVA_HOME` to that JDK and `DEVELOPER_DIR` to your Xcode `Contents/Developer` directory:
 
 ```sh
-./gradlew assemble -PannealVersion=0.1.0-preview.2+mc26.3
+./gradlew assemble -PannealVersion=0.1.0-preview.2+mc26.4.1
 ```
 
-The player jar is written to `build/libs/anneal-0.1.0-preview.2+mc26.3.jar`. Passing `-PannealVersion` with a release or preview version builds the player profile (`BuildProfile.DEVELOPMENT = false`) and excludes developer tooling; ordinary local builds produce a `-local` development jar.
+The player jar is written to `build/libs/anneal-0.1.0-preview.2+mc26.4.1.jar`. Passing `-PannealVersion` with a release or preview version builds the player profile (`BuildProfile.DEVELOPMENT = false`) and excludes developer tooling; ordinary local builds produce a `-local` development jar.
 
 ## Verify a release
 
@@ -41,7 +41,7 @@ Every release page on [annealmc.com/releases](https://annealmc.com/releases/) pu
 1. **Check the SHA-256 hash** of the downloaded (or locally built) jar against the `SHA-256` shown on the release page:
 
 ```sh
-shasum -a 256 anneal-0.1.0-preview.2+mc26.3.jar
+shasum -a 256 anneal-0.1.0-preview.2+mc26.4.1.jar
 ```
 
 2. **Verify the Ed25519 signature** using the signed `release.json` from the release page and a full JDK 25 in Terminal (using the public key pinned in [`ReleaseKey.java`](src/client/java/dev/anneal/client/update/ReleaseKey.java)). Save this as `VerifyAnneal.java`:
@@ -99,7 +99,7 @@ public class VerifyAnneal {
 Then run:
 
 ```sh
-java VerifyAnneal.java release.json 'anneal-0.1.0-preview.2+mc26.3.jar'
+java VerifyAnneal.java release.json 'anneal-0.1.0-preview.2+mc26.4.1.jar'
 ```
 
 This runs the same size, SHA-256, and Ed25519 verification that Anneal's in-game updater performs, without executing the downloaded jar.

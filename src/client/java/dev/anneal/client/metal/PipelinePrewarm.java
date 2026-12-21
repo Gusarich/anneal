@@ -2,15 +2,14 @@ package dev.anneal.client.metal;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import dev.anneal.client.AnnealClient;
 import dev.anneal.client.play.PlayRecorder;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelTargetBundle;
-import net.minecraft.client.renderer.oit.OitPipelineSet;
 import net.minecraft.resources.Identifier;
 
 /**
@@ -107,7 +106,12 @@ public final class PipelinePrewarm {
     // ---------------------------------------------------------------- registration and the reload's lists
 
     public static void collect(RenderPipeline pipeline){if(pipeline!=null)synchronized(registered){if(registeredIds.add(pipeline))registered.add(pipeline);}}
-    public static void collect(OitPipelineSet set){if(set!=null){collect(set.depthBoundsPipeline());collect(set.transmittancePipeline());collect(set.accumulatePipeline());}}
+
+    /** Marks the start of vanilla's 26.4.1 precompile list construction during a resource reload. */
+    public static void listingStarted(){
+        listedAt=System.nanoTime();applyAt=0;skipped=0;inserted=0;
+        handed=List.of();handedIds=identitySet();reloading=false;
+    }
 
     /** The registered items (each once, in order) that neither list holds by identity: what vanilla's precompile skips. */
     static <T> List<T> skippedBy(Collection<? extends T> registered,Collection<? extends T> required,Collection<? extends T> optional){

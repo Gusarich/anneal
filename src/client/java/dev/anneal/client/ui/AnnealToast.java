@@ -5,9 +5,9 @@ import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.toasts.Toast;
 import net.minecraft.client.gui.components.toasts.ToastManager;
-import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.FormattedCharSequence;
@@ -60,7 +60,7 @@ public final class AnnealToast implements Toast {
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, Font font, long fullyVisibleForMs) {
         if (mainMenuOnly && !AnnealUi.atMainMenu()) return;
-        g.blitSprite(RenderPipelines.GUI_TEXTURED, BACKGROUND, 0, 0, width(), height());
+        g.blitSprite(GuiPipeline.TEXTURED, BACKGROUND, 0, 0, width(), height());
         int y = TITLE_Y;
         for (var line : lines) {
             g.text(font, line, TEXT_X, y, textColor, false);

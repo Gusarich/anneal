@@ -35,7 +35,7 @@ public final class AnnealUi {
         // Every screen's tick (render thread) and every HUD frame show pending toasts once loading has finished.
         ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> ScreenEvents.afterTick(screen).register(s -> showToasts()));
         net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry.addLast(
-            Identifier.fromNamespaceAndPath("anneal", "notices"), (graphics, delta) -> showToasts());
+            Identifier.fromNamespaceAndPath("anneal", "notices"), graphics -> showToasts());
         ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
             if (!(screen instanceof TitleScreen)) return;
             if (firstTitle) {

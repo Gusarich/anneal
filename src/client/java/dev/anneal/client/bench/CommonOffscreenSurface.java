@@ -50,6 +50,7 @@ public final class CommonOffscreenSurface implements GpuSurface {
     }
     @Override public Optional<Configuration> currentConfiguration(){return Optional.ofNullable(configuration);}
     @Override public Collection<PresentMode> supportedPresentModes(){return List.of(PresentMode.FIFO);}
+    @Override public boolean isDXGI(){return real.isDXGI();}
     @Override public boolean isSuboptimal(){return false;}
     @Override public boolean isAcquired(){return acquired;}
     @Override public void acquireNextTexture() {

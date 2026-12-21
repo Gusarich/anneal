@@ -122,9 +122,9 @@ public final class MetalBackend implements GpuBackend {
     public long createWindow(String title,int width,int height,long flags) {
         return SDLVideo.SDL_CreateWindow(title,width,height,flags|SDLVideo.SDL_WINDOW_METAL);
     }
-    public GpuDevice createDevice(GpuDebugOptions debug) throws BackendCreationException {
+    public GpuDevice createDevice(String appName,int appVersion,GpuDebugOptions debug) throws BackendCreationException {
         try {
-            return new FrontendGpuDevice(new MetalDevice());
+            return new FrontendGpuDevice(new MetalDevice(),debug);
         } catch (Throwable t) {
             throw failed("create its device", t);
         }

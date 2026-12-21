@@ -12,18 +12,10 @@ import java.util.List;
  * identity. So an eligible pass is opened <em>pending</em>: its native begin block is kept, and the state set
  * before its first draw is recorded, last write wins per binding. The first draw (or {@link #ensureBegun()})
  * runs the deferred clears this pass does not absorb, begins the pass and replays the state in the order
- * pipeline, vertex buffers, index buffer, uniforms (in last-write order), scissor, push constants. A pass that
+ * pipeline, vertex buffers, index buffer, uniforms (in last-write order), scissor, viewport, push constants. A pass that
  * ends while still pending issues nothing; the clears it carried (absorbed deferred clears and explicit clear
- * values) are deferred again, under {@link PendingClears}' invariant: absorbed by the next full-area pass on
+ * values with Store) are deferred again, under {@link PendingClears}' invariant: absorbed by the next full-area pass on
  * that attachment or executed before anything else can observe the texture.
- *
- * <p>Eligible: elision on, the render area covers every attachment (a partial area makes the native begin
- * encode scoped clears), and every attachment that carries a clear is deferrable. The caller additionally
- * keeps paths that encode native draws outside {@link MetalPass} eager.
- *
- * <p>With elision on, fences do not run deferred clears either ({@link #beforeFence}): a fence only marks
- * command completion, every vanilla fence guards buffer reuse, and textures with pending clears are private
- * GPU memory that no CPU access reaches without a flush (readbacks, copies and uploads flush first).
  *
  * <p>Pure Java: every native effect goes through {@link Sink}, so {@code LazyPassContracts} checks the exact
  * operation stream. With elision off, passes begin immediately. Render thread only.
@@ -35,7 +27,7 @@ final class PassRecorder<T> {
         void begin(long[] block,int length);
         /** END_PASS (op 14). */
         void end();
-        /** A state op inside a pass: PIPELINE, UNIFORM_BUFFER, UNIFORM_TEXTURE, VERTEX_BUFFER, INDEX_BUFFER, SCISSOR or TEXEL_BUFFER. */
+        /** A state op inside a pass: PIPELINE, UNIFORM_BUFFER, UNIFORM_TEXTURE, VERTEX_BUFFER, INDEX_BUFFER, SCISSOR, VIEWPORT or TEXEL_BUFFER. */
         void state(int op,long a,long b,long c,long d,long e);
         /** PUSH_CONSTANTS (op 23) with {@code data}'s remaining bytes. */
         void pushConstants(ByteBuffer data);
@@ -53,14 +45,27 @@ final class PassRecorder<T> {
     /** Native binds outside the sink on the open pass (MetalPass's live-vertex rebind and indirect draws, native draws). */
     void external(){sink.external();}
 
+    static final int LOAD_LOAD=0,LOAD_CLEAR=1,LOAD_DONT_CARE=2;
+
     /** One attachment of the pass about to be opened; the encoder fills these before {@link #open}. */
     static final class Attachment<T> {
         T texture;int mip;long handle;int width,height;
-        boolean clear;float red,green,blue,alpha;double depth;
+        boolean clear;int loadAction;boolean store=true;
+        float red,green,blue,alpha;double depth;
+        boolean hasDepthAspect=true,hasStencilAspect;
+        int stencilLoadAction;boolean stencilStore=true;int clearStencil;
         /** An unused color attachment slot. */
-        void absent(){texture=null;clear=false;}
+        void absent(){
+            texture=null;clear=false;loadAction=LOAD_LOAD;store=true;
+            hasDepthAspect=true;hasStencilAspect=false;stencilLoadAction=LOAD_LOAD;stencilStore=true;clearStencil=0;
+        }
         void load(T texture,int mip,long handle,int width,int height){
-            this.texture=texture;this.mip=mip;this.handle=handle;this.width=width;this.height=height;clear=false;
+            this.texture=texture;this.mip=mip;this.handle=handle;this.width=width;this.height=height;
+            clear=false;loadAction=LOAD_LOAD;store=true;
+            hasDepthAspect=true;hasStencilAspect=false;stencilLoadAction=LOAD_LOAD;stencilStore=true;clearStencil=0;
+        }
+        void dontCare(T texture,int mip,long handle,int width,int height){
+            load(texture,mip,handle,width,height);loadAction=LOAD_DONT_CARE;
         }
         void clear(T texture,int mip,long handle,int width,int height,float red,float green,float blue,float alpha){
             load(texture,mip,handle,width,height);clearColor(red,green,blue,alpha);
@@ -68,21 +73,27 @@ final class PassRecorder<T> {
         void clear(T texture,int mip,long handle,int width,int height,double depth){
             load(texture,mip,handle,width,height);clearDepth(depth);
         }
-        void clearColor(float red,float green,float blue,float alpha){clear=true;this.red=red;this.green=green;this.blue=blue;this.alpha=alpha;}
-        void clearDepth(double depth){clear=true;this.depth=depth;}
+        void clearColor(float red,float green,float blue,float alpha){clear=true;loadAction=LOAD_CLEAR;this.red=red;this.green=green;this.blue=blue;this.alpha=alpha;}
+        void clearDepth(double depth){clear=true;loadAction=LOAD_CLEAR;this.depth=depth;}
+        void setStore(boolean store){this.store=store;}
+        void setDepthStencil(boolean hasDepthAspect,boolean hasStencilAspect,int stencilLoadAction,boolean stencilStore,int clearStencil){
+            this.hasDepthAspect=hasDepthAspect;this.hasStencilAspect=hasStencilAspect;
+            this.stencilLoadAction=stencilLoadAction;this.stencilStore=stencilStore;this.clearStencil=clearStencil&0xFF;
+        }
     }
 
     static final int PIPELINE=MetalNative.PIPELINE,UNIFORM_BUFFER=MetalNative.UNIFORM_BUFFER,UNIFORM_TEXTURE=MetalNative.UNIFORM_TEXTURE,
-        VERTEX_BUFFER=MetalNative.VERTEX_BUFFER,INDEX_BUFFER=MetalNative.INDEX_BUFFER,SCISSOR=MetalNative.SCISSOR,TEXEL_BUFFER=MetalNative.TEXEL_BUFFER;
+        VERTEX_BUFFER=MetalNative.VERTEX_BUFFER,INDEX_BUFFER=MetalNative.INDEX_BUFFER,SCISSOR=MetalNative.SCISSOR,
+        TEXEL_BUFFER=MetalNative.TEXEL_BUFFER,VIEWPORT=MetalNative.VIEWPORT;
     private static final int NONE=0,PENDING=1,BEGUN=2;
-    /** Native binding table size (ops 16-18 reject other indices). */
-    private static final int SLOTS=16;
+    /** Native buffer/vertex table size (16 UBOs, 16 vertex buffers) and texture table size (32 textures). */
+    private static final int SLOTS=16,TEX_SLOTS=32,UNIFORM_KEYS=SLOTS+2*TEX_SLOTS;
     private final PendingClears<T> clears;
     private final Sink<T> sink;
     @SuppressWarnings("unchecked")
     private Attachment<T>[] colors=new Attachment[8];
     private final Attachment<T> depth=new Attachment<>();
-    private int colorCount;private boolean hasDepth;
+    private int colorCount;private boolean hasDepth,noPark;
     private int state=NONE;
     private long[] block=new long[8+6*8];private int blockLength;
 
@@ -91,10 +102,11 @@ final class PassRecorder<T> {
     private int vertexMask;private final long[] vertex=new long[2*SLOTS];
     private boolean hasIndex;private long indexHandle,indexBytes;
     private boolean hasScissor;private final long[] scissor=new long[4];
+    private boolean hasViewport;private final long[] viewport=new long[4];
     private boolean hasConstants;private ByteBuffer constants;
-    /** Uniform bindings in last-write order; key = kind*SLOTS+index, kinds 0 buffer, 1 texture, 2 texel buffer. */
-    private final int[] order=new int[3*SLOTS];private int orderCount;
-    private final long[] uniform=new long[4*3*SLOTS];
+    /** Uniform bindings in last-write order; keys 0..15 UBO, 16..47 texture, 48..79 texel buffer. */
+    private final int[] order=new int[UNIFORM_KEYS];private int orderCount;
+    private final long[] uniform=new long[4*UNIFORM_KEYS];
     private long opened,eager,begunAtDraw,elided,deferredAgain;
 
     PassRecorder(PendingClears<T> clears,Sink<T> sink){this.clears=clears;this.sink=sink;}
@@ -113,8 +125,12 @@ final class PassRecorder<T> {
      * this pass's load actions where it covers the whole attachment; the others run before the pass begins.
      */
     void open(int colorCount,boolean hasDepth,int x,int y,int width,int height,boolean elide){
+        open(colorCount,hasDepth,x,y,width,height,elide,false);
+    }
+
+    void open(int colorCount,boolean hasDepth,int x,int y,int width,int height,boolean elide,boolean noPark){
         if(state!=NONE)throw new IllegalStateException("Render pass opened inside another");
-        this.colorCount=colorCount;this.hasDepth=hasDepth;
+        this.colorCount=colorCount;this.hasDepth=hasDepth;this.noPark=noPark;
         for(int i=0;i<colorCount;i++)color(i);
         if(!hasDepth)depth.absent();
         boolean full=coversAllAttachments(x,y,width,height);
@@ -122,19 +138,19 @@ final class PassRecorder<T> {
             for(int i=0;i<colorCount;i++){
                 var a=colors[i];
                 if(a.texture==null||!full)continue;
-                if(a.clear){clears.supersede(a.texture,a.mip,false);continue;}
+                if(a.loadAction==LOAD_CLEAR||a.loadAction==LOAD_DONT_CARE){clears.supersede(a.texture,a.mip,false);continue;}
                 var entry=clears.absorb(a.texture,a.mip,false);
                 if(entry!=null)a.clearColor(entry.red(),entry.green(),entry.blue(),entry.alpha());
             }
-            if(hasDepth&&full){
-                if(depth.clear)clears.supersede(depth.texture,depth.mip,true);
+            if(hasDepth&&depth.hasDepthAspect&&full){
+                if(depth.loadAction==LOAD_CLEAR||depth.loadAction==LOAD_DONT_CARE)clears.supersede(depth.texture,depth.mip,true);
                 else{
                     var entry=clears.absorb(depth.texture,depth.mip,true);
                     if(entry!=null)depth.clearDepth(entry.depthValue());
                 }
             }
         }
-        boolean lazy=elide&&full&&carriedClearsDeferrable();
+        boolean lazy=elide&&!noPark&&full&&(!hasDepth||!depth.hasStencilAspect)&&carriedClearsDeferrable();
         // Lazily, the remaining clears run at the first draw: until then nothing can observe a texture.
         if(!lazy)flushClears();
         writeBlock(x,y,width,height);
@@ -149,16 +165,16 @@ final class PassRecorder<T> {
         if(state==PENDING){begunAtDraw++;begin();}
     }
 
-    /** Ends the pass. A pending one issues nothing and defers the clears it carried again. */
+    /** Ends the pass. A pending one issues nothing and defers the stored clears it carried again. */
     void close(){
         try{
             if(state==PENDING){
                 elided++;
                 for(int i=0;i<colorCount;i++){
                     var a=colors[i];
-                    if(a.texture!=null&&a.clear){clears.defer(new PendingClears.Entry<>(a.texture,a.mip,false,a.red,a.green,a.blue,a.alpha,0));deferredAgain++;}
+                    if(a.texture!=null&&a.clear&&a.store){clears.defer(new PendingClears.Entry<>(a.texture,a.mip,false,a.red,a.green,a.blue,a.alpha,0));deferredAgain++;}
                 }
-                if(hasDepth&&depth.clear){clears.defer(new PendingClears.Entry<>(depth.texture,depth.mip,true,0,0,0,0,depth.depth));deferredAgain++;}
+                if(hasDepth&&depth.hasDepthAspect&&depth.clear&&depth.store){clears.defer(new PendingClears.Entry<>(depth.texture,depth.mip,true,0,0,0,0,depth.depth));deferredAgain++;}
             }else{
                 sink.end();
             }
@@ -166,7 +182,7 @@ final class PassRecorder<T> {
             state=NONE;
             resetRecording();
             for(int i=0;i<colorCount;i++)colors[i].absent();
-            depth.absent();colorCount=0;hasDepth=false;
+            depth.absent();colorCount=0;hasDepth=false;noPark=false;
         }
     }
 
@@ -216,6 +232,15 @@ final class PassRecorder<T> {
         return p;
     }
 
+    /** Begin block for clearing a stencil (or depth-stencil) texture's stencil aspect only. */
+    static long[] stencilClearBlock(long stencilView,byte stencilValue,int width,int height){
+        var p=new long[8];
+        p[0]=0;p[1]=width;p[2]=height;
+        p[5]=stencilView;
+        p[6]=(1L<<16)|8L|(1L<<4)|((long)(stencilValue&0xFF)<<8)|(1L<<17);
+        return p;
+    }
+
     long openedCount(){return opened;}
     long eagerCount(){return eager;}
     long begunAtDrawCount(){return begunAtDraw;}
@@ -238,18 +263,27 @@ final class PassRecorder<T> {
             case PIPELINE->{pipeline=a;hasPipeline=true;}
             case INDEX_BUFFER->{indexHandle=a;indexBytes=b;hasIndex=true;}
             case SCISSOR->{scissor[0]=a;scissor[1]=b;scissor[2]=c;scissor[3]=d;hasScissor=true;}
+            case VIEWPORT->{viewport[0]=a;viewport[1]=b;viewport[2]=c;viewport[3]=d;hasViewport=true;}
             case VERTEX_BUFFER->{
                 if(a<SLOTS||a>=2*SLOTS)return false;   // outside the native table: native rejects it as before
                 int slot=(int)a-SLOTS;
                 vertex[2*slot]=b;vertex[2*slot+1]=c;vertexMask|=1<<slot;
             }
-            case UNIFORM_BUFFER,UNIFORM_TEXTURE,TEXEL_BUFFER->{
+            case UNIFORM_BUFFER->{
                 if(a<0||a>=SLOTS)return false;
-                int index=(int)a,kind=op==UNIFORM_BUFFER?0:op==UNIFORM_TEXTURE?1:2,key=kind*SLOTS+index;
+                int key=(int)a;
+                forget(key);
+                order[orderCount++]=key;
+                uniform[4*key]=b;uniform[4*key+1]=c;uniform[4*key+2]=d;uniform[4*key+3]=e;
+            }
+            case UNIFORM_TEXTURE,TEXEL_BUFFER->{
+                if(a<0||a>=TEX_SLOTS)return false;
+                int index=(int)a;
+                int key=(op==UNIFORM_TEXTURE?SLOTS:SLOTS+TEX_SLOTS)+index;
                 forget(key);
                 // A texture binding replaces all a texel buffer did at that index; a texel buffer replaces
                 // only the texture of an earlier texture binding (its sampler and native shadow remain).
-                if(kind==1)forget(2*SLOTS+index);
+                if(op==UNIFORM_TEXTURE)forget(SLOTS+TEX_SLOTS+index);
                 order[orderCount++]=key;
                 uniform[4*key]=b;uniform[4*key+1]=c;uniform[4*key+2]=d;uniform[4*key+3]=e;
             }
@@ -298,25 +332,40 @@ final class PassRecorder<T> {
     private boolean carriedClearsDeferrable(){
         for(int i=0;i<colorCount;i++){
             var a=colors[i];
-            if(a.texture!=null&&a.clear&&!sink.deferrable(a.texture))return false;
+            if(a.texture!=null&&a.clear&&a.store&&!sink.deferrable(a.texture))return false;
         }
-        return !hasDepth||!depth.clear||sink.deferrable(depth.texture);
+        return !hasDepth||!depth.hasDepthAspect||!depth.clear||!depth.store||sink.deferrable(depth.texture);
     }
-    /** The native begin block: color count, area, depth (view, clear?, value), then 6 per color (view, clear?, RGBA). */
+    /** The native begin block: color count, area, depth/stencil (view, flags, value), then 6 per color (view, flags, RGBA). */
     private void writeBlock(int x,int y,int width,int height){
         blockLength=8+6*colorCount;
         if(block.length<blockLength)block=new long[blockLength];
         Arrays.fill(block,0,blockLength,0L);
         block[0]=colorCount;block[1]=width;block[2]=height;block[3]=x;block[4]=y;
+        long depthFlags=noPark?(1L<<17):0L;
         if(hasDepth){
             block[5]=depth.handle;
-            if(depth.clear){block[6]=1;block[7]=Double.doubleToRawLongBits(depth.depth);}
+            if(depth.hasDepthAspect){
+                depthFlags|=(depth.loadAction&3L);
+                if(!depth.store)depthFlags|=4L;
+                if(depth.loadAction==LOAD_CLEAR)block[7]=Double.doubleToRawLongBits(depth.depth);
+            }else{
+                depthFlags|=(1L<<16);
+            }
+            if(depth.hasStencilAspect){
+                depthFlags|=8L;
+                depthFlags|=((long)(depth.stencilLoadAction&3)<<4);
+                if(!depth.stencilStore)depthFlags|=64L;
+                depthFlags|=((long)(depth.clearStencil&0xFF)<<8);
+            }
         }
+        block[6]=depthFlags;
         for(int k=0,i=8;k<colorCount;k++,i+=6){
             var a=colors[k];
             if(a.texture==null)continue;
             block[i]=a.handle;
-            if(a.clear){block[i+1]=1;block[i+2]=bits(a.red);block[i+3]=bits(a.green);block[i+4]=bits(a.blue);block[i+5]=bits(a.alpha);}
+            block[i+1]=(a.loadAction&3L)|(a.store?0L:4L);
+            if(a.loadAction==LOAD_CLEAR){block[i+2]=bits(a.red);block[i+3]=bits(a.green);block[i+4]=bits(a.blue);block[i+5]=bits(a.alpha);}
         }
     }
     private static long bits(double x){return Double.doubleToRawLongBits(x);}
@@ -326,19 +375,24 @@ final class PassRecorder<T> {
             System.arraycopy(order,i+1,order,i,orderCount-i-1);orderCount--;return;
         }
     }
-    /** Issues the recorded state: pipeline, vertex buffers by slot, index buffer, uniforms in last-write order, scissor, push constants. */
+    /** Issues the recorded state: pipeline, vertex buffers by slot, index buffer, uniforms in last-write order, scissor, viewport, push constants. */
     private void replay(){
         if(hasPipeline)sink.state(PIPELINE,pipeline,0,0,0,0);
         for(int slot=0;slot<SLOTS;slot++)if((vertexMask&1<<slot)!=0)sink.state(VERTEX_BUFFER,slot+SLOTS,vertex[2*slot],vertex[2*slot+1],0,0);
         if(hasIndex)sink.state(INDEX_BUFFER,indexHandle,indexBytes,0,0,0);
         for(int i=0;i<orderCount;i++){
-            int key=order[i],kind=key/SLOTS;
-            sink.state(kind==0?UNIFORM_BUFFER:kind==1?UNIFORM_TEXTURE:TEXEL_BUFFER,key%SLOTS,uniform[4*key],uniform[4*key+1],uniform[4*key+2],uniform[4*key+3]);
+            int key=order[i];
+            int op,index;
+            if(key<SLOTS){op=UNIFORM_BUFFER;index=key;}
+            else if(key<SLOTS+TEX_SLOTS){op=UNIFORM_TEXTURE;index=key-SLOTS;}
+            else{op=TEXEL_BUFFER;index=key-SLOTS-TEX_SLOTS;}
+            sink.state(op,index,uniform[4*key],uniform[4*key+1],uniform[4*key+2],uniform[4*key+3]);
         }
         if(hasScissor)sink.state(SCISSOR,scissor[0],scissor[1],scissor[2],scissor[3],0);
+        if(hasViewport)sink.state(VIEWPORT,viewport[0],viewport[1],viewport[2],viewport[3],0);
         if(hasConstants)sink.pushConstants(constants.duplicate());
     }
     private void resetRecording(){
-        hasPipeline=hasIndex=hasScissor=hasConstants=false;vertexMask=0;orderCount=0;
+        hasPipeline=hasIndex=hasScissor=hasViewport=hasConstants=false;vertexMask=0;orderCount=0;
     }
 }

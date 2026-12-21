@@ -45,11 +45,11 @@ struct AnnealLiveSceneRenderer {
 #endif
  }
  struct Job {uint64_t vertices,bounds;int32_t origin[4];uint32_t span[4];};
- struct SpatialJob {uint64_t vertices,bounds,faces;uint32_t quads,capacity;};
- static_assert(sizeof(SpatialJob)==32);
+ struct SpatialJob {uint64_t vertices,bounds,faces;uint32_t quads,capacity,bakedQuads,extendedColors;};
+ static_assert(sizeof(SpatialJob)==40);
  static_assert(sizeof(Job)==48);
  id<MTLComputePipelineState> prepareView=nil,buildSpatial=nil,buildDirectory=nil,orderDirectory=nil,resetMeshArgs=nil,finalizeMeshArgs=nil;
- id<MTLRenderPipelineState> pipelines[2]={nil,nil},forwardPipelines[2]={nil,nil};
+ id<MTLRenderPipelineState> pipelines[3][2]={{nil,nil},{nil,nil},{nil,nil}},forwardPipelines[3][2]={{nil,nil},{nil,nil},{nil,nil}};
  AnnealLiveModeSelector selector;
  int forcedStrategy=-1; // Private attribution: -1 adaptive, 0 forward, 1 hierarchy.
  std::shared_ptr<AnnealLiveViewBanks> inlineViews;
@@ -225,26 +225,33 @@ struct AnnealLiveSceneRenderer {
   prepareViewInPass=[dev newRenderPipelineStateWithMeshDescriptor:viewDescriptor
     options:MTLPipelineOptionNone reflection:nil error:&error];
   require(prepareViewInPass!=nil,error.description.UTF8String);
-  for(int layer=0;layer<2;layer++){
-   auto d=[MTLMeshRenderPipelineDescriptor new];
-   d.objectFunction=[library newFunctionWithName:@"live_packed_hierarchy_object"];
-   d.meshFunction=[library newFunctionWithName:@"live_packed_mesh"];
-   d.fragmentFunction=[fragmentLibrary newFunctionWithName:layer?@"live_cutout":@"live_solid"];
-   d.maxTotalThreadsPerObjectThreadgroup=32;d.maxTotalThreadsPerMeshThreadgroup=128;
-   d.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth=YES;
-   d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth=YES;
-   d.payloadMemoryLength=272;d.maxTotalThreadgroupsPerMeshGrid=32;
-   d.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
-   d.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
-   pipelines[layer]=[dev newRenderPipelineStateWithMeshDescriptor:d
-     options:MTLPipelineOptionNone reflection:nil error:&error];
-   require(pipelines[layer]!=nil,error.description.UTF8String);
-   require(pipelines[layer].objectThreadExecutionWidth==32,"Terrain requires a 32-lane object SIMD");
-   d.objectFunction=[library newFunctionWithName:@"live_packed_object"];
-   forwardPipelines[layer]=[dev newRenderPipelineStateWithMeshDescriptor:d
-     options:MTLPipelineOptionNone reflection:nil error:&error];
-   require(forwardPipelines[layer]!=nil,error.description.UTF8String);
-   require(forwardPipelines[layer].objectThreadExecutionWidth==32,"Terrain forward object SIMD");
+  for(int fogMode=0;fogMode<3;fogMode++){
+   bool improvedFog=fogMode>=1,cloudsInFog=fogMode>=2;
+   MTLFunctionConstantValues* constants=[MTLFunctionConstantValues new];
+   [constants setConstantValue:&improvedFog type:MTLDataTypeBool atIndex:0];
+   [constants setConstantValue:&cloudsInFog type:MTLDataTypeBool atIndex:1];
+   for(int layer=0;layer<2;layer++){
+    auto d=[MTLMeshRenderPipelineDescriptor new];
+    d.objectFunction=[library newFunctionWithName:@"live_packed_hierarchy_object"];
+    d.meshFunction=[library newFunctionWithName:@"live_packed_mesh"];
+    d.fragmentFunction=[fragmentLibrary newFunctionWithName:layer?@"live_cutout":@"live_solid" constantValues:constants error:&error];
+    require(d.fragmentFunction!=nil,error?error.description.UTF8String:"Terrain fragment function specialization failed");
+    d.maxTotalThreadsPerObjectThreadgroup=32;d.maxTotalThreadsPerMeshThreadgroup=128;
+    d.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth=YES;
+    d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth=YES;
+    d.payloadMemoryLength=272;d.maxTotalThreadgroupsPerMeshGrid=32;
+    d.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    d.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+    pipelines[fogMode][layer]=[dev newRenderPipelineStateWithMeshDescriptor:d
+      options:MTLPipelineOptionNone reflection:nil error:&error];
+    require(pipelines[fogMode][layer]!=nil,error.description.UTF8String);
+    require(pipelines[fogMode][layer].objectThreadExecutionWidth==32,"Terrain requires a 32-lane object SIMD");
+    d.objectFunction=[library newFunctionWithName:@"live_packed_object"];
+    forwardPipelines[fogMode][layer]=[dev newRenderPipelineStateWithMeshDescriptor:d
+      options:MTLPipelineOptionNone reflection:nil error:&error];
+    require(forwardPipelines[fogMode][layer]!=nil,error.description.UTF8String);
+    require(forwardPipelines[fogMode][layer].objectThreadExecutionWidth==32,"Terrain forward object SIMD");
+   }
   }
   auto d=[MTLDepthStencilDescriptor new];
   d.depthCompareFunction=MTLCompareFunctionGreaterEqual;d.depthWriteEnabled=YES;
@@ -286,9 +293,11 @@ struct AnnealLiveSceneRenderer {
     p.bounds[layer]=[dev newBufferWithLength:size_t(capacity)*64u options:MTLResourceStorageModePrivate];require(p.bounds[layer]!=nil,"Live scene bounds allocation");
     {
      size_t faceBytes=size_t(p.quads[layer])*4u;
-     if(linearGeometry)faceBytes=((faceBytes+15u)&~size_t(15u))+size_t(p.quads[layer])*112u;
+     if(linearGeometry)faceBytes=((faceBytes+15u)&~size_t(15u))+size_t(p.quads[layer])*128u;
      p.faces[layer]=[dev newBufferWithLength:faceBytes options:MTLResourceStorageModePrivate];require(p.faces[layer]!=nil,"Live spatial face indices allocation");
-     spatialChanged.push_back({p.vertices[layer].gpuAddress,p.bounds[layer].gpuAddress,p.faces[layer].gpuAddress,p.quads[layer],capacity});
+     uint32_t bakedQuads=uint32_t((p.sourceBytes[layer]-p.quads[layer]*32u)/128u);
+     require(bakedQuads>0u,"Live spatial baked quad count");
+     spatialChanged.push_back({p.vertices[layer].gpuAddress,p.bounds[layer].gpuAddress,p.faces[layer].gpuAddress,p.quads[layer],capacity,bakedQuads,store.extendedColors?1u:0u});
      spatialOutputs.push_back(p.bounds[layer]);spatialOutputs.push_back(p.faces[layer]);
     }
    }
@@ -552,12 +561,24 @@ struct AnnealLiveSceneRenderer {
   [enc setMeshBuffer:input.uniforms[0] offset:input.offsets[0] atIndex:2];[enc setMeshBuffer:frameView offset:0 atIndex:7];[enc setMeshBytes:frame length:16 atIndex:8];
   [enc setMeshTexture:input.textures[0] atIndex:4];[enc setMeshSamplerState:input.samplers[0] atIndex:4];
   for(int u=0;u<4;u++)[enc setFragmentBuffer:input.uniforms[u] offset:input.offsets[u] atIndex:u];
+  int fogMode=input.improvedFog?(input.cloudsInFog?2:1):0;
+  float depthDecode=AnnealPassFusion::worldDepthDecode(input.color,input.depth);
+  [enc setFragmentBytes:&depthDecode length:sizeof(float) atIndex:4];
   [enc setFragmentTexture:input.textures[1] atIndex:5];[enc setFragmentSamplerState:input.samplers[1] atIndex:5];
+  if(fogMode>=1){
+   require(input.skyTexture!=nil,"Improved fog sky texture missing");
+   [enc setFragmentTexture:input.skyTexture atIndex:6];
+  }
+  if(fogMode==2){
+   require(input.cloudsTexture!=nil&&input.cloudsDepthTexture!=nil,"Clouds-in-fog textures missing");
+   [enc setFragmentTexture:input.cloudsTexture atIndex:7];
+   [enc setFragmentTexture:input.cloudsDepthTexture atIndex:8];
+  }
   // Preserve SOLID-before-CUTOUT within each visibility phase.
   for(int layer=0;layer<2;layer++)if(jobCounts[layer]){
    AnnealGpuStages::pipeline(enc,layer==0?@"native-SOLID":@"native-CUTOUT");
 
-   [enc setRenderPipelineState:!useHierarchy?forwardPipelines[layer]:pipelines[layer]];[enc setObjectBuffer:directories[layer] offset:0 atIndex:0];[enc setMeshBuffer:directories[layer] offset:0 atIndex:0];
+   [enc setRenderPipelineState:!useHierarchy?forwardPipelines[fogMode][layer]:pipelines[fogMode][layer]];[enc setObjectBuffer:directories[layer] offset:0 atIndex:0];[enc setMeshBuffer:directories[layer] offset:0 atIndex:0];
     if(objectBroad)[enc setObjectBuffer:objectBounds[layer] offset:0 atIndex:15];
     if(residentUnitHistory)[enc setObjectBuffer:unitHistories[layer] offset:0 atIndex:16];
     if(groupHistory&&useHierarchy){

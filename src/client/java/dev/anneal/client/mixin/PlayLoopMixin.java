@@ -29,9 +29,9 @@ public abstract class PlayLoopMixin {
     @Inject(method="runTick(Z)V",at=@At(value="INVOKE",target="Lnet/minecraft/client/Minecraft;runAllTasks()V",shift=At.Shift.AFTER))
     private void anneal$tasksEnd(CallbackInfo ci){PlayStages.end(PlayStages.TASKS);}
 
-    @Inject(method="runTick(Z)V",at=@At(value="INVOKE",target="Lnet/minecraft/client/renderer/texture/TextureManager;tick()V"))
+    @Inject(method="runTick(Z)V",at=@At(value="INVOKE",target="Lnet/minecraft/client/resources/model/sprite/AtlasManager;tick()V"))
     private void anneal$texturesBegin(CallbackInfo ci){PlayStages.begin(PlayStages.TEXTURES);}
-    @Inject(method="runTick(Z)V",at=@At(value="INVOKE",target="Lnet/minecraft/client/renderer/texture/TextureManager;tick()V",shift=At.Shift.AFTER))
+    @Inject(method="runTick(Z)V",at=@At(value="INVOKE",target="Lnet/minecraft/client/resources/model/sprite/AtlasManager;tick()V",shift=At.Shift.AFTER))
     private void anneal$texturesEnd(CallbackInfo ci){PlayStages.end(PlayStages.TEXTURES);}
 
     @Inject(method="runTick(Z)V",at=@At(value="INVOKE",target="Lnet/minecraft/client/Minecraft;tick()V"))

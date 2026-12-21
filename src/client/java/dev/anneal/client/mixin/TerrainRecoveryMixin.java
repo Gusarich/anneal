@@ -16,13 +16,14 @@ import org.spongepowered.asm.mixin.Mixin;
 public abstract class TerrainRecoveryMixin {
     @WrapMethod(method="renderGroup")
     private void anneal$recover(ChunkSectionLayerGroup group,RenderPass pass,GpuSampler sampler,
-            GpuTextureView atlas,boolean wireframe,Operation<Void> original){
-        try{original.call(group,pass,sampler,atlas,wireframe);}
+            GpuTextureView atlas,ChunkSectionsToRender.ImprovedFogTextures improvedFogTextures,
+            boolean wireframe,boolean checkWaterMask,Operation<Void> original){
+        try{original.call(group,pass,sampler,atlas,improvedFogTextures,wireframe,checkWaterMask);}
         catch(TerrainEncodingException failure){
-            // 26.3 renderLayers pushes one group immediately before render(),
+            // 26.4.1 renderLayers pushes one group immediately before render(),
             // and has no finally-pop when the backend throws.
             pass.popDebugGroup();
-            TerrainEngine.recover(failure).renderGroup(group,pass,sampler,atlas,wireframe);
+            TerrainEngine.recover(failure).renderGroup(group,pass,sampler,atlas,improvedFogTextures,wireframe,checkWaterMask);
         }
     }
 }

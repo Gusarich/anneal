@@ -23,6 +23,7 @@
     "SectionTaskAccessor",
     "PreferredGraphicsApiMixin",
     "CompiledMeshMixin",
+    "CompiledSectionMeshBytesMixin",
     "CameraScenarioMixin",
     "IndirectTerrainAccessor",
     "FramerateLimiterMixin",

@@ -22,10 +22,13 @@ static id<MTLTexture> bandColor,bandDepth;
 static unsigned bandPhase=0;
 static bool bandPass=false;
 static uint64_t bandClears=0,bandMaterializations=0;
-static MTLViewport viewport(NSUInteger w,NSUInteger h){
+static MTLViewport viewport(MTLViewport live){
     double low=mode()==4&&bandPass?.25*bandPhase:0.0;
     double high=mode()==4&&bandPass?.25*(bandPhase+1):1.0;
-    return MTLViewport{0,0,double(w),double(h),low,high};
+    return MTLViewport{live.originX,live.originY,live.width,live.height,low,high};
+}
+static MTLViewport viewport(NSUInteger w,NSUInteger h){
+    return viewport(MTLViewport{0,0,double(w),double(h),0.0,1.0});
 }
 static void resetBands(){bandColor=nil;bandDepth=nil;bandPhase=0;bandPass=false;}
 static void flush();
@@ -111,7 +114,8 @@ static void prepareBands(id<MTLDevice> device,id<MTLCommandBuffer> command,
     bool single=color&&color.textureType==MTLTextureType2D&&color.sampleCount==1&&!next.stencilAttachment.texture;
     for(int i=1;i<8;i++)single&=next.colorAttachments[i].texture==nil;
     single&=!next.colorAttachments[0].resolveTexture&&!next.depthAttachment.resolveTexture;
-    bool supported=full&&single&&(!depth||(depth.pixelFormat==MTLPixelFormatDepth32Float&&
+    bool supported=full&&single&&next.colorAttachments[0].storeAction==MTLStoreActionStore&&
+        (!depth||(depth.pixelFormat==MTLPixelFormatDepth32Float&&next.depthAttachment.storeAction==MTLStoreActionStore&&
         depth.textureType==MTLTextureType2D&&depth.sampleCount==1&&depth.width==color.width&&depth.height==color.height));
     bool clear=depth&&next.depthAttachment.loadAction==MTLLoadActionClear;
     bool initial=supported&&depth&&clear&&next.depthAttachment.clearDepth==0&&
@@ -167,19 +171,22 @@ static id<MTLRenderCommandEncoder> begin(id<MTLDevice> device,MTLRenderPassDescr
     for(int i=0;i<8;i++){
         auto a=previous.colorAttachments[i],b=next.colorAttachments[i];
         match&=same(a.texture,b.texture)&&a.level==b.level&&a.slice==b.slice&&a.depthPlane==b.depthPlane&&
-            !a.resolveTexture&&!b.resolveTexture&&(!b.texture||b.loadAction==MTLLoadActionLoad);
+            !a.resolveTexture&&!b.resolveTexture&&
+            (!a.texture||a.storeAction==MTLStoreActionStore)&&
+            (!b.texture||(b.loadAction==MTLLoadActionLoad&&b.storeAction==MTLStoreActionStore));
     }
     auto a=previous.depthAttachment,b=next.depthAttachment;
     // A logical color-only pass can keep the physical depth attachment. Its
     // pipeline uses the matching attachment format, but comparison and writes
     // remain disabled. This avoids storing/reloading color for name tags.
-    bool keepDepth=match&&(mode()==3||(mode()==4&&bandPass))&&a.texture&&!b.texture&&!a.resolveTexture;
+    bool keepDepth=match&&(mode()==3||(mode()==4&&bandPass))&&a.texture&&a.texture.pixelFormat==MTLPixelFormatDepth32Float&&a.storeAction==MTLStoreActionStore&&!b.texture&&!a.resolveTexture;
     if(keepDepth){
         b.texture=a.texture;b.level=a.level;b.slice=a.slice;b.depthPlane=a.depthPlane;
         b.loadAction=MTLLoadActionLoad;b.storeAction=MTLStoreActionStore;
     }
 
-    match&=same(a.texture,b.texture)&&a.level==b.level&&a.slice==b.slice&&!a.resolveTexture&&!b.resolveTexture;
+    match&=same(a.texture,b.texture)&&a.level==b.level&&a.slice==b.slice&&!a.resolveTexture&&!b.resolveTexture&&
+        (!a.texture||a.storeAction==MTLStoreActionStore)&&(!b.texture||b.storeAction==MTLStoreActionStore);
     bool clear=b.texture&&b.loadAction==MTLLoadActionClear;
     if(clear){
         match&=mode()>=2&&next.colorAttachments[0].texture!=nil;

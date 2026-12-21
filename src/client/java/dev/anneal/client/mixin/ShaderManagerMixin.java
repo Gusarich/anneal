@@ -33,12 +33,12 @@ public abstract class ShaderManagerMixin {
     }
 
     /** Every compile of the reload has finished here, and apply may still throw (a required program failed). */
-    @Inject(method = "apply(Lcom/mojang/renderpearl/api/device/GpuDevice;Lnet/minecraft/client/renderer/ShaderManager$PendingResults;)V", at = @At("HEAD"))
+    @Inject(method = "apply(Lcom/mojang/blaze3d/pipeline/PipelineBuilder;Lnet/minecraft/client/renderer/ShaderManager$PendingResults;)V", at = @At("HEAD"))
     private void anneal$applying(CallbackInfo ci) {
         PipelinePrewarm.applying();
     }
 
-    @Inject(method = "apply(Lcom/mojang/renderpearl/api/device/GpuDevice;Lnet/minecraft/client/renderer/ShaderManager$PendingResults;)V", at = @At("RETURN"))
+    @Inject(method = "apply(Lcom/mojang/blaze3d/pipeline/PipelineBuilder;Lnet/minecraft/client/renderer/ShaderManager$PendingResults;)V", at = @At("RETURN"))
     private void anneal$applied(CallbackInfo ci) {
         dev.anneal.client.metal.NoopVignette.applied();
         PipelinePrewarm.applied();

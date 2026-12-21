@@ -30,7 +30,7 @@ static inline const char* annealBundleValue(const char* name){
     static constexpr Entry defaults[]={
         {"ANNEAL_TERRAIN_SCENE_RENDER","1"},
         {"ANNEAL_TERRAIN_SCENE_SPARSE_UPDATES","1"},
-        {"ANNEAL_PASS_FUSION","depth-bands"},
+        {"ANNEAL_PASS_FUSION","retain-depth"},
         {"ANNEAL_PASS_FUSION_CLEAR","vertex"},
 #if !ANNEAL_DEVELOPMENT
         // Selected player shader policy and conservative depth pyramid.

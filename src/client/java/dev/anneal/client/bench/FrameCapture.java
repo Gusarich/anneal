@@ -205,7 +205,7 @@ public final class FrameCapture {
         j.addProperty("visible_sections", StageProfiler.visibleSections);
         if (workload) j.add("workload", WorkloadSnapshot.capture(mc));
         j.addProperty("player_eye_height", mc.player == null ? 0 : mc.player.getEyeHeight());
-        j.addProperty("camera_fluid", mc.gameRenderer.mainCamera().getFluidInCamera().toString());
+        j.addProperty("camera_fluid", mc.gameRenderer.mainCamera().getFogType().toString());
         var fog = mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState.fogData;
         var fogJson = new JsonObject();
         fogJson.addProperty("environmental_start", fog.environmentalStart);

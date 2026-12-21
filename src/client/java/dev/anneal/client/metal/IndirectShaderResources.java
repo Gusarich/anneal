@@ -23,7 +23,7 @@ final class IndirectShaderResources {
             var resource=Pattern.compile("\\[\\[(texture|sampler)\\((\\d+)\\)]]").matcher(argument);
             if(resource.find()) {
                 int slot=Integer.parseInt(resource.group(2));boolean texture=resource.group(1).equals("texture");
-                if(slot>=16)throw new IllegalStateException("Indirect texture slot exceeds binding table");
+                if(texture?slot>=32:slot>=16)throw new IllegalStateException("Indirect resource slot exceeds binding table: "+slot);
                 if(texture)textures|=1<<slot;else samplers|=1<<slot;
                 int id=2*slot+(texture?0:1);fields.put(id,"    "+unadorned+" [[id("+id+")]];");
                 calls.add("annealResources."+variable);
