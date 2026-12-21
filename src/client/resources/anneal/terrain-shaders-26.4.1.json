@@ -1,0 +1,20 @@
+{
+  "minecraft:shaders/core/terrain.fsh": "30f40044910a77cbe364db9c46dd8660ecfbc1a7cbbceddb7308fbec014bf82e",
+  "minecraft:shaders/core/terrain.vsh": [
+    "ed7a8fc19bf72cb672eac4a1c0c8ab54a15261045e385e73758fc14ab69f6ed4",
+    "7970377a00b9c4f702117a2345f24c208765301dd970f7d4b4e58e9249e87940"
+  ],
+  "minecraft:shaders/include/chunksection.glsl": "88374e98f1554e574697efb938acb3b841e4ea9a936f451c24b6cf102874d6ac",
+  "minecraft:shaders/include/fog.glsl": "c96edf62b3dca66b2dc314516b0cd74f2e12fbe7514342e28a5440ad8dfc49be",
+  "minecraft:shaders/include/globals.glsl": "85784f154ace14501ff33310a69b48e6d01f3af30b52444ce6192b9049be1060",
+  "minecraft:shaders/include/oit.glsl": "605438be7e9c26256af745dd61e1a59f18c1c1bb66969b1a42cafea794af774e",
+  "minecraft:shaders/include/oit_add_transmittance.glsl": "a8e12643acee288d1c627bfd5a4e2ed17b29ca2d35e16e949c9f380573816979",
+  "minecraft:shaders/include/oit_common.glsl": "185013044cdafed496acb7ba64866ea062238e451b92e3f522978165452d1a10",
+  "minecraft:shaders/include/oit_depth_bounds.glsl": "892f076e405e784f44da5f1a59c4aedeffe45b6a1b56ef733ff515c3218c4a04",
+  "minecraft:shaders/include/oit_depth_sample.glsl": "e4ea8a95c944c429980a7ec5febe91afba79cb1ca93fc4507d8fc9e59f7d3778",
+  "minecraft:shaders/include/oit_sample.glsl": "b76ae2e9c00532720fe2d32a7dc0543ef6a1ebb75ac7d7c558576c7aa6677bfd",
+  "minecraft:shaders/include/projection.glsl": "54ad58fcd6b3811992a9432628dba49900b2d9d33e075424224b0e7f0603818e",
+  "minecraft:shaders/include/sample_lightmap.glsl": "f0e64544b55cbfb634bc3b38980c115529b4c2a38643c58888a45d81f9fb93dc",
+  "minecraft:shaders/include/terrainglobals.glsl": "92fce71e096e2bab975c192b0b52c433a1fe2694c13259e2d4654bde3814aac9",
+  "minecraft:shaders/include/texture_sampling.glsl": "ffd52a2ed71dc43f83295c71ba7648e20b5b81d3ae43b8d64b027b1881c55c7b"
+}

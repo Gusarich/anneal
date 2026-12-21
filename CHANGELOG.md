@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.0-preview.2 for Minecraft 26.3 and 26.4.1
+
+Maintenance preview adding Minecraft 26.4.1 support alongside 26.3 and fixing early startup UI and hardware reporting bugs found after Preview 1.
+
+### Added
+
+- Support for Minecraft 26.4.1 (alongside Minecraft 26.3).
+
+### Fixed
+
+- Fixed external-display VSync notices showing raw translation keys (`anneal.vsync.warning.title`) when raised before Minecraft finishes loading language resources.
+- Fixed GPU family reporting for Apple A18 Pro Macs (MacBook Neo) in Anneal settings and diagnostic reports (`Apple 9` instead of `unknown`).
+
 ## 0.1.0-preview.1 for Minecraft 26.3
 
 First public preview of Anneal, a Fabric mod with a native Apple Metal renderer for Apple silicon Macs. Preview 1 sets up the foundations for future work: a custom Metal renderer, a new terrain engine for M3 and newer GPUs, and CPU optimizations across the frame pipeline.

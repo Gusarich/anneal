@@ -86,9 +86,9 @@ static id<MTLBuffer> indexBuffer;
 static MTLIndexType indexType;
 static NSUInteger indexBytes=2;
 static MTLPrimitiveType primitive=MTLPrimitiveTypeTriangle;
-static bool passDepth=false;
+static bool passDepth=false,passStencil=false,passNoPark=false;
 // Attachment formats of the current render pass (pipelines created inside a pass must match them).
-static MTLPixelFormat passColorFormat0=MTLPixelFormatInvalid,passDepthFormat=MTLPixelFormatInvalid;
+static MTLPixelFormat passColorFormat0=MTLPixelFormatInvalid,passDepthFormat=MTLPixelFormatInvalid,passStencilFormat=MTLPixelFormatInvalid;
 static bool triangleFan=false;
 static NSMutableDictionary<NSNumber*,id<MTLBuffer>> *fanIndices;
 static NSUInteger passWidth,passHeight;
@@ -100,14 +100,30 @@ static AnnealOcclusion occlusion;
 static uint32_t completedGpuIndexedErrors=0;
 static uint64_t bufferAllocations=0;
 static id<MTLRenderPipelineState> surfaceBlitPipeline;
-static id<MTLTexture> textureBindings[16];
+static id<MTLTexture> textureBindings[32];
 static id<MTLSamplerState> samplerBindings[16];
+struct AnnealTexelViewKey {
+    uintptr_t buffer;
+    MTLPixelFormat format;
+    NSUInteger offset;
+    NSUInteger length;
+    bool operator==(const AnnealTexelViewKey& o) const {
+        return buffer==o.buffer&&format==o.format&&offset==o.offset&&length==o.length;
+    }
+};
+static std::vector<std::pair<AnnealTexelViewKey,__strong id<MTLTexture>>> texelViewCache;
+static void annealEvictTexelViews(uintptr_t buffer){
+    if(texelViewCache.empty())return;
+    texelViewCache.erase(std::remove_if(texelViewCache.begin(),texelViewCache.end(),
+        [buffer](const auto& item){return item.first.buffer==buffer;}),texelViewCache.end());
+}
 static const bool terrainSceneConfigured=annealBundleValue("ANNEAL_TERRAIN_SCENE_RENDER")!=nullptr;
 static bool terrainLiveConfigured=terrainSceneConfigured;
 static bool terrainLiveDrawn=false;
 static uint64_t terrainLiveFrame=0;
 static MTLRenderPassDescriptor* livePass;
 static MTLScissorRect liveScissor;
+static MTLViewport liveViewport;
 static id<MTLBuffer> liveBindings[32];
 static NSUInteger liveOffsets[32];
 static NSData* livePushConstants;
@@ -184,7 +200,7 @@ static inline void metricDraws(jlong count){
 @public
     uint32_t textureMask,samplerMask;
     id<MTLArgumentEncoder> encoder;
-    id<MTLTexture> textures[16];
+    id<MTLTexture> textures[32];
     id<MTLSamplerState> samplers[16];
     AnnealArgumentSnapshot *snapshot;
 }
@@ -206,6 +222,23 @@ static AnnealTextureArguments* makeTextureArguments(id<MTLFunction> function,NSD
 @property(nonatomic,strong) id<MTLRenderPipelineState> withoutDepth;
 @property(nonatomic,strong) id<MTLDepthStencilState> depth;
 @property(nonatomic,strong) id<MTLDepthStencilState> noDepth;
+@property(nonatomic) bool hasFixedDepthFormat;
+@property(nonatomic) bool hasStencil;
+@property(nonatomic) uint32_t stencilFrontRef;
+@property(nonatomic) uint32_t stencilBackRef;
+@property(nonatomic) bool readsExternalDepth;
+@property(nonatomic) int slotGlobals;
+@property(nonatomic) int slotProjection;
+@property(nonatomic) int slotTerrainUniform;
+@property(nonatomic) int slotFog;
+@property(nonatomic) int slotSampler0;
+@property(nonatomic) int slotSampler2;
+@property(nonatomic) int slotSkySampler;
+@property(nonatomic) int slotCloudsSampler;
+@property(nonatomic) int slotCloudsDepthSampler;
+@property(nonatomic) int sampSampler0;
+@property(nonatomic) int sampSampler2;
+@property(nonatomic) int terrainFogMode;
 @property(nonatomic) MTLCullMode cull;
 @property(nonatomic) MTLTriangleFillMode fill;
 @property(nonatomic) MTLPrimitiveType primitive;
@@ -343,12 +376,12 @@ static void ensureCommand(){if(!command){
 static void bindTextureArguments(AnnealTextureArguments* table,bool fragment){
     if(!table)return;
     bool changed=table->snapshot==nil;
-    for(int slot=0;slot<16;slot++){
+    for(int slot=0;slot<32;slot++){
         if(table->textureMask&(1u<<slot)){
             if(!textureBindings[slot])throw std::runtime_error("Indirect shader texture is unbound");
             changed|=table->textures[slot]!=textureBindings[slot];
         }
-        if(table->samplerMask&(1u<<slot)){
+        if(slot<16&&(table->samplerMask&(1u<<slot))){
             if(!samplerBindings[slot])throw std::runtime_error("Indirect shader sampler is unbound");
             changed|=table->samplers[slot]!=samplerBindings[slot];
         }
@@ -360,13 +393,13 @@ static void bindTextureArguments(AnnealTextureArguments* table,bool fragment){
         next.buffer.label=@"Anneal immutable texture arguments";
         [table->encoder setArgumentBuffer:next.buffer offset:0];
         NSMutableArray* retained=[NSMutableArray new];
-        for(int slot=0;slot<16;slot++){
+        for(int slot=0;slot<32;slot++){
             if(table->textureMask&(1u<<slot)){
                 table->textures[slot]=textureBindings[slot];
                 [table->encoder setTexture:textureBindings[slot] atIndex:2*slot];
                 [retained addObject:textureBindings[slot]];
             }
-            if(table->samplerMask&(1u<<slot)){
+            if(slot<16&&(table->samplerMask&(1u<<slot))){
                 table->samplers[slot]=samplerBindings[slot];
                 [table->encoder setSamplerState:samplerBindings[slot] atIndex:2*slot+1];
                 [retained addObject:samplerBindings[slot]];
@@ -377,7 +410,7 @@ static void bindTextureArguments(AnnealTextureArguments* table,bool fragment){
     AnnealArgumentSnapshot* snapshot=table->snapshot;
     if(fragment)[render setFragmentBuffer:snapshot.buffer offset:0 atIndex:29];
     else [render setVertexBuffer:snapshot.buffer offset:0 atIndex:29];
-    for(int slot=0;slot<16;slot++)if(table->textureMask&(1u<<slot))
+    for(int slot=0;slot<32;slot++)if(table->textureMask&(1u<<slot))
         [render useResource:table->textures[slot] usage:MTLResourceUsageRead stages:fragment?MTLRenderStageFragment:MTLRenderStageVertex];
     // Argument buffers contain handles, not ownership. Retain this immutable
     // snapshot (including samplers) until this command buffer's completion.
@@ -385,10 +418,10 @@ static void bindTextureArguments(AnnealTextureArguments* table,bool fragment){
     [commandRetainedObjects addObject:snapshot];
 }
 
-static void clearPassState(){indexBuffer=nil;currentPipeline=nil;for(int i=0;i<16;i++){textureBindings[i]=nil;samplerBindings[i]=nil;}livePass=nil;livePushConstants=nil;for(int i=0;i<32;i++){liveBindings[i]=nil;liveOffsets[i]=0;}}
+static void clearPassState(){indexBuffer=nil;currentPipeline=nil;for(int i=0;i<32;i++)textureBindings[i]=nil;for(int i=0;i<16;i++)samplerBindings[i]=nil;livePass=nil;livePushConstants=nil;passDepth=false;passStencil=false;passNoPark=false;for(int i=0;i<32;i++){liveBindings[i]=nil;liveOffsets[i]=0;}}
 static void endPass(){AnnealPassFusion::flush();if(render){[render endEncoding];render=nil;}AnnealPassFusion::resumed=false;clearPassState();}
 static void logicalEndPass(){
-    if(!AnnealPassFusion::mode()){endPass();return;}
+    if(!AnnealPassFusion::mode()||passNoPark){endPass();return;}
     if(render){AnnealPassFusion::park(render,livePass);render=nil;}
     clearPassState();
 }
@@ -397,23 +430,31 @@ static void resumeGamePass(const char* label){
     MTLRenderPassDescriptor* rp=[livePass copy];
     for(int i=0;i<8;i++)if(rp.colorAttachments[i].texture)rp.colorAttachments[i].loadAction=MTLLoadActionLoad;
     if(rp.depthAttachment.texture)rp.depthAttachment.loadAction=MTLLoadActionLoad;
+    if(rp.stencilAttachment.texture)rp.stencilAttachment.loadAction=MTLLoadActionLoad;
     // A logical depth-free pass may have inherited depth solely for fusion.
     // Detach it before a texture read requires a genuine new pass.
     if(!passDepth)rp.depthAttachment.texture=nil;
     livePass=rp;passDepthFormat=rp.depthAttachment.texture?rp.depthAttachment.texture.pixelFormat:MTLPixelFormatInvalid;
+    passStencilFormat=rp.stencilAttachment.texture?rp.stencilAttachment.texture.pixelFormat:MTLPixelFormatInvalid;
     render=AnnealGpuStages::render(command,rp,label);
     if(!render)throw std::runtime_error("Pass fusion hazard restart failed");
-    [render setViewport:AnnealPassFusion::viewport(passWidth,passHeight)];
+    [render setViewport:AnnealPassFusion::viewport(liveViewport)];
     [render setScissorRect:liveScissor];[render setFrontFacingWinding:MTLWindingClockwise];
-    if(currentPipeline){auto p=currentPipeline;[render setRenderPipelineState:livePass.depthAttachment.texture?p.withDepth:p.withoutDepth];
-        [render setDepthStencilState:passDepth?p.depth:p.noDepth];[render setCullMode:p.cull];
+    if(currentPipeline){auto p=currentPipeline;
+        id<MTLRenderPipelineState> rps=p.hasFixedDepthFormat?p.withDepth:(livePass.depthAttachment.texture?p.withDepth:p.withoutDepth);
+        [render setRenderPipelineState:rps];
+        [render setDepthStencilState:(passDepth||passStencil)?p.depth:p.noDepth];
+        if(p.hasStencil)[render setStencilFrontReferenceValue:p.stencilFrontRef backReferenceValue:p.stencilBackRef];
+        [render setCullMode:p.cull];
         [render setTriangleFillMode:p.fill];[render setDepthBias:p.bias slopeScale:p.slope clamp:0];}
     for(int i=0;i<32;i++)if(liveBindings[i]){
         [render setVertexBuffer:liveBindings[i] offset:liveOffsets[i] atIndex:i];
         if(i<16)[render setFragmentBuffer:liveBindings[i] offset:liveOffsets[i] atIndex:i];
     }
-    for(int i=0;i<16;i++){
+    for(int i=0;i<32;i++)if(textureBindings[i]){
         [render setVertexTexture:textureBindings[i] atIndex:i];[render setFragmentTexture:textureBindings[i] atIndex:i];
+    }
+    for(int i=0;i<16;i++)if(samplerBindings[i]){
         [render setVertexSamplerState:samplerBindings[i] atIndex:i];[render setFragmentSamplerState:samplerBindings[i] atIndex:i];
     }
     if(livePushConstants.length){[render setVertexBytes:livePushConstants.bytes length:livePushConstants.length atIndex:30];
@@ -552,6 +593,7 @@ static MTLPixelFormat pixel(int f){
         else throw std::runtime_error("3-channel texture formats need macOS 27");
         if(formats[f]==MTLPixelFormatInvalid)throw std::runtime_error("3-channel texture formats need a build with the macOS 27 SDK");
     }
+    if(f==53&&device&&!device.isDepth24Stencil8PixelFormatSupported)return MTLPixelFormatDepth32Float_Stencil8;
     return formats[f];
 }
 static MTLVertexFormat vertexFormat(int f){
@@ -580,18 +622,49 @@ static id<MTLBuffer> fanBuffer(NSUInteger vertices){
     if(!result){result=[device newBufferWithLength:(vertices-2)*3*4 options:MTLResourceStorageModeShared];uint32_t *p=(uint32_t*)result.contents;for(NSUInteger i=0;i<vertices-2;i++){p[3*i]=0;p[3*i+1]=(uint32_t)i+1;p[3*i+2]=(uint32_t)i+2;}fanIndices[@(vertices)]=result;}return result;
 }
 
+static MTLStencilDescriptor *makeStencilFace(NSDictionary *d){
+    if(!d)return nil;
+    MTLStencilDescriptor *s=[MTLStencilDescriptor new];
+    s.stencilFailureOperation=(MTLStencilOperation)[d[@"fail"] intValue];
+    s.depthStencilPassOperation=(MTLStencilOperation)[d[@"pass"] intValue];
+    s.depthFailureOperation=(MTLStencilOperation)[d[@"depthFail"] intValue];
+    s.stencilCompareFunction=compare([d[@"compare"] intValue]);
+    s.readMask=[d[@"compareMask"] unsignedIntValue]&0xFFu;
+    s.writeMask=[d[@"writeMask"] unsignedIntValue]&0xFFu;
+    return s;
+}
+static int slotFromMap(NSDictionary *map,NSString *key){
+    NSNumber *v=map?map[key]:nil;
+    return v?v.intValue:-1;
+}
+
 static AnnealPipeline *createPipeline(NSDictionary *info){
     MTLRenderPipelineDescriptor *desc=[MTLRenderPipelineDescriptor new];desc.label=info[@"name"];
-    bool useGpuIndexedIcb=gpuIndexedIcb&&[desc.label containsString:@"terrain"]&&[desc.label hasSuffix:@"_multidraw"];
+    bool useGpuIndexedIcb=gpuIndexedIcb&&[desc.label containsString:@"terrain"]&&([desc.label hasSuffix:@"_multi_draw"]||[desc.label hasSuffix:@"_multidraw"]);
     desc.supportIndirectCommandBuffers=useGpuIndexedIcb;
     AnnealPipeline *p=[AnnealPipeline new];p.name=info[@"name"];p.gpuIndexedIcb=useGpuIndexedIcb;
+    NSDictionary *uSlots=info[@"uniform_slots"];
+    NSDictionary *sSlots=info[@"sampler_slots"];
+    p.slotGlobals=slotFromMap(uSlots,@"Globals");
+    p.slotProjection=slotFromMap(uSlots,@"Projection");
+    p.slotTerrainUniform=slotFromMap(uSlots,@"TerrainUniform");
+    p.slotFog=slotFromMap(uSlots,@"Fog");
+    p.slotSampler0=slotFromMap(uSlots,@"Sampler0");
+    p.slotSampler2=slotFromMap(uSlots,@"Sampler2");
+    p.slotSkySampler=slotFromMap(uSlots,@"SkySampler");
+    p.slotCloudsSampler=slotFromMap(uSlots,@"CloudsSampler");
+    p.slotCloudsDepthSampler=slotFromMap(uSlots,@"CloudsDepthSampler");
+    p.sampSampler0=slotFromMap(sSlots,@"Sampler0");
+    p.sampSampler2=slotFromMap(sSlots,@"Sampler2");
+    p.readsExternalDepth=(p.slotCloudsDepthSampler>=0)||(slotFromMap(uSlots,@"WaterMaskSampler")>=0);
+    p.terrainFogMode=(p.slotCloudsSampler>=0&&p.slotCloudsDepthSampler>=0&&p.slotSkySampler>=0)?2:(p.slotSkySampler>=0?1:0);
     for(NSDictionary *shader in info[@"shaders"]){
         NSError *error=nil;
         NSString *source=shader[@"source"];
         if([shader[@"stage"] intValue]!=0)source=annealRewriteRgss(source);
         const char* fast=annealBundleValue("ANNEAL_GAME_FAST_FRAGMENT");
         bool fastFragment=[shader[@"stage"] intValue]!=0&&fast&&
-            (!strcmp(fast,"all")||(!strcmp(fast,"translucent")&&[p.name containsString:@"translucent_terrain"]));
+            (!strcmp(fast,"all")||(!strcmp(fast,"translucent")&&([p.name containsString:@"translucent_terrain"]||[p.name containsString:@"terrain_translucent"])));
         id<MTLLibrary> lib=annealReferenceLibrary(device,source,&error,fastFragment);
         if(!lib)fail([NSString stringWithFormat:@"MSL compilation %@: %@",info[@"name"],error]);
         id<MTLFunction> fn=[lib newFunctionWithName:shader[@"entry"]];if(!fn)fail(@"MSL entry point missing");
@@ -604,38 +677,106 @@ static AnnealPipeline *createPipeline(NSDictionary *info){
     desc.vertexDescriptor=vd;
     NSUInteger i=0;for(id item in info[@"targets"]){if(item!=[NSNull null]){NSDictionary *c=item;auto ca=desc.colorAttachments[i];ca.pixelFormat=pixel([c[@"format"] intValue]);int mask=[c[@"mask"] intValue];ca.writeMask=(MTLColorWriteMask)(((mask&1)?8:0)|((mask&2)?4:0)|((mask&4)?2:0)|((mask&8)?1:0));NSArray *b=c[@"blend"];if(b){ca.blendingEnabled=YES;ca.sourceRGBBlendFactor=factor([b[0] intValue]);ca.destinationRGBBlendFactor=factor([b[1] intValue]);ca.rgbBlendOperation=(MTLBlendOperation)[b[2] intValue];ca.sourceAlphaBlendFactor=factor([b[3] intValue]);ca.destinationAlphaBlendFactor=factor([b[4] intValue]);ca.alphaBlendOperation=(MTLBlendOperation)[b[5] intValue];}}i++;}
     NSError *error=nil;
-    desc.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
-    p.withDepth=[device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if(!p.withDepth)fail([NSString stringWithFormat:@"Metal pipeline %@: %@",desc.label,error]);
-    // The occluder pipeline (OcclusionShader) has no colour target and no fragment stage; it only renders depth.
-    if(!info[@"occluder_depth_abi"]){desc.depthAttachmentPixelFormat=MTLPixelFormatInvalid;p.withoutDepth=[device newRenderPipelineStateWithDescriptor:desc error:&error];if(!p.withoutDepth)fail([NSString stringWithFormat:@"Metal pipeline without depth %@: %@",desc.label,error]);}
+    int depthFmt=info[@"depthFormat"]?[info[@"depthFormat"] intValue]:-2;
+    int stencilFmt=info[@"stencilFormat"]?[info[@"stencilFormat"] intValue]:-1;
+    if(depthFmt>=0||stencilFmt>=0){
+        desc.depthAttachmentPixelFormat=depthFmt>=0?pixel(depthFmt):MTLPixelFormatInvalid;
+        desc.stencilAttachmentPixelFormat=stencilFmt>=0?pixel(stencilFmt):MTLPixelFormatInvalid;
+        p.withDepth=[device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if(!p.withDepth)fail([NSString stringWithFormat:@"Metal pipeline %@: %@",desc.label,error]);
+        p.withoutDepth=nil;
+        p.hasFixedDepthFormat=true;
+    }else if(depthFmt==-1){
+        desc.depthAttachmentPixelFormat=MTLPixelFormatInvalid;
+        desc.stencilAttachmentPixelFormat=MTLPixelFormatInvalid;
+        p.withoutDepth=[device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if(!p.withoutDepth)fail([NSString stringWithFormat:@"Metal pipeline without depth %@: %@",desc.label,error]);
+        if(AnnealPassFusion::mode()>=3){
+            desc.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+            p.withDepth=[device newRenderPipelineStateWithDescriptor:desc error:&error];
+            if(!p.withDepth)fail([NSString stringWithFormat:@"Metal pipeline with retained depth %@: %@",desc.label,error]);
+        }
+        p.hasFixedDepthFormat=false;
+    }else{
+        desc.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+        p.withDepth=[device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if(!p.withDepth)fail([NSString stringWithFormat:@"Metal pipeline %@: %@",desc.label,error]);
+        // The occluder pipeline (OcclusionShader) has no colour target and no fragment stage; it only renders depth.
+        if(!info[@"occluder_depth_abi"]){desc.depthAttachmentPixelFormat=MTLPixelFormatInvalid;p.withoutDepth=[device newRenderPipelineStateWithDescriptor:desc error:&error];if(!p.withoutDepth)fail([NSString stringWithFormat:@"Metal pipeline without depth %@: %@",desc.label,error]);}
+        p.hasFixedDepthFormat=false;
+    }
 #if ANNEAL_DEVELOPMENT
     AnnealFramePacket::pipelinePair(p.withDepth,p.withoutDepth);
 #endif
-    MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];bool depth=[info[@"depth"] boolValue];ds.depthCompareFunction=depth?compare([info[@"compare"] intValue]):MTLCompareFunctionAlways;ds.depthWriteEnabled=depth&&[info[@"writeDepth"] boolValue];p.depth=[device newDepthStencilStateWithDescriptor:ds];
-    ds.depthCompareFunction=MTLCompareFunctionAlways;ds.depthWriteEnabled=NO;p.noDepth=[device newDepthStencilStateWithDescriptor:ds];
+    MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];bool depth=[info[@"depth"] boolValue];ds.depthCompareFunction=depth?compare([info[@"compare"] intValue]):MTLCompareFunctionAlways;ds.depthWriteEnabled=depth&&[info[@"writeDepth"] boolValue];
+    NSDictionary *stencil=info[@"stencil"];
+    if(stencil){
+        ds.frontFaceStencil=makeStencilFace(stencil[@"front"]);
+        ds.backFaceStencil=makeStencilFace(stencil[@"back"]);
+        p.hasStencil=true;
+        p.stencilFrontRef=[stencil[@"front"][@"reference"] unsignedIntValue]&0xFFu;
+        p.stencilBackRef=[stencil[@"back"][@"reference"] unsignedIntValue]&0xFFu;
+    }
+    p.depth=[device newDepthStencilStateWithDescriptor:ds];
+    MTLDepthStencilDescriptor *nds=[MTLDepthStencilDescriptor new];
+    nds.depthCompareFunction=MTLCompareFunctionAlways;nds.depthWriteEnabled=NO;p.noDepth=[device newDepthStencilStateWithDescriptor:nds];
     if(!p.depth||!p.noDepth)throw std::runtime_error("depth state creation failed");
     p.cull=[info[@"cull"] boolValue]?MTLCullModeBack:MTLCullModeNone;p.fill=[info[@"wireframe"] boolValue]?MTLTriangleFillModeLines:MTLTriangleFillModeFill;p.primitive=topology([info[@"topology"] intValue]);p.triangleFan=[info[@"topology"] intValue]==6;p.bias=[info[@"bias"] floatValue];p.slope=[info[@"slope"] floatValue];return p;
 }
 
 
+static bool isNativeTerrainCandidate(AnnealPipeline *p){
+    if(!terrainLiveConfigured||!p)return false;
+    if([p.name containsString:@"wireframe"]||[p.name containsString:@"oit_"])return false;
+    return [p.name containsString:@"terrain_solid"]||[p.name containsString:@"solid_terrain"]
+        ||[p.name containsString:@"terrain_cutout"]||[p.name containsString:@"cutout_terrain"];
+}
+
 // SOLID/CUTOUT are owned by the native scene; other layers use ordinary draws.
 static bool terrainLiveDraw(){
-    if(!terrainLiveConfigured||!currentPipeline)return false;
-    const bool solid=[currentPipeline.name containsString:@"solid_terrain"];
-    const bool cutout=[currentPipeline.name containsString:@"cutout_terrain"];
-    if(!solid&&!cutout)return false;
+    if(!isNativeTerrainCandidate(currentPipeline))return false;
+    const bool solid=[currentPipeline.name containsString:@"terrain_solid"]||[currentPipeline.name containsString:@"solid_terrain"];
     if(terrainLiveDrawn)return true;
     if(!livePass||!passDepth||passColorFormat0==MTLPixelFormatInvalid||!solid){
         terrainLiveConfigured=false;
+        if(AnnealPassFusion::bandPass&&currentPipeline.readsExternalDepth)restoreLogicalDepth();
         throw AnnealTerrainFailure("Terrain pass is not compatible with the native engine");
     }
     if(AnnealPassFusion::bandPass&&AnnealPassFusion::bandPhase!=0)restoreLogicalDepth();
     AnnealTerrainLiveInputs input{};
-    input.version=2;input.command=command;input.color=livePass.colorAttachments[0].texture;
+    input.version=3;input.command=command;input.color=livePass.colorAttachments[0].texture;
     input.depth=livePass.depthAttachment.texture;input.frame=terrainLiveFrame;input.scissor=liveScissor;
-    for(int i=0;i<4;i++){input.uniforms[i]=liveBindings[i];input.offsets[i]=liveOffsets[i];}
-    for(int i=0;i<2;i++){input.textures[i]=textureBindings[i+4];input.samplers[i]=samplerBindings[i+4];}
+    auto bindBuf=[&](int dst,int slot){if(slot>=0&&slot<16){input.uniforms[dst]=liveBindings[slot];input.offsets[dst]=liveOffsets[slot];}};
+    if(currentPipeline.slotGlobals>=0){
+        bindBuf(0,currentPipeline.slotGlobals);
+        bindBuf(1,currentPipeline.slotProjection);
+        bindBuf(2,currentPipeline.slotTerrainUniform);
+        bindBuf(3,currentPipeline.slotFog);
+    }else{
+        for(int i=0;i<4;i++){input.uniforms[i]=liveBindings[i];input.offsets[i]=liveOffsets[i];}
+    }
+    if(currentPipeline.slotSampler0>=0&&currentPipeline.slotSampler2>=0){
+        input.textures[0]=textureBindings[currentPipeline.slotSampler2];
+        input.samplers[0]=currentPipeline.sampSampler2>=0?samplerBindings[currentPipeline.sampSampler2]:nil;
+        input.textures[1]=textureBindings[currentPipeline.slotSampler0];
+        input.samplers[1]=currentPipeline.sampSampler0>=0?samplerBindings[currentPipeline.sampSampler0]:nil;
+    }else{
+        for(int i=0;i<2;i++){input.textures[i]=textureBindings[i+4];input.samplers[i]=samplerBindings[i+4];}
+    }
+    input.improvedFog=currentPipeline.terrainFogMode>=1;
+    input.cloudsInFog=currentPipeline.terrainFogMode>=2;
+    input.skyTexture=currentPipeline.slotSkySampler>=0?textureBindings[currentPipeline.slotSkySampler]:nil;
+    input.cloudsTexture=currentPipeline.slotCloudsSampler>=0?textureBindings[currentPipeline.slotCloudsSampler]:nil;
+    input.cloudsDepthTexture=currentPipeline.slotCloudsDepthSampler>=0?textureBindings[currentPipeline.slotCloudsDepthSampler]:nil;
+    bool bindingsOk=input.uniforms[0]&&input.uniforms[1]&&input.uniforms[2]&&input.uniforms[3]
+        &&input.textures[0]&&input.samplers[0]&&input.textures[1]&&input.samplers[1]
+        &&(!input.improvedFog||input.skyTexture!=nil)
+        &&(!input.cloudsInFog||(input.cloudsTexture!=nil&&input.cloudsDepthTexture!=nil));
+    if(!bindingsOk){
+        terrainLiveConfigured=false;
+        if(AnnealPassFusion::bandPass&&currentPipeline.readsExternalDepth)restoreLogicalDepth();
+        throw AnnealTerrainFailure("Terrain uniforms or fog textures are missing for native engine");
+    }
     bool keptEncoder=false;
     std::string terrainFailure;
     try {
@@ -657,19 +798,23 @@ static bool terrainLiveDraw(){
     MTLRenderPassDescriptor* restored=[livePass copy];
     for(int i=0;i<8;i++)if(restored.colorAttachments[i].texture)restored.colorAttachments[i].loadAction=MTLLoadActionLoad;
     restored.depthAttachment.loadAction=MTLLoadActionLoad;
+    if(restored.stencilAttachment.texture)restored.stencilAttachment.loadAction=MTLLoadActionLoad;
     render=AnnealGpuStages::render(command,restored,"game-after-native-terrain");
     if(!render)throw std::runtime_error("Private terrain pass restore failed");
     }
-    [render setViewport:AnnealPassFusion::viewport(passWidth,passHeight)];
+    [render setViewport:AnnealPassFusion::viewport(liveViewport)];
     [render setScissorRect:liveScissor];[render setFrontFacingWinding:MTLWindingClockwise];
     auto p=currentPipeline;[render setRenderPipelineState:p.withDepth];[render setDepthStencilState:p.depth];
+    if(p.hasStencil)[render setStencilFrontReferenceValue:p.stencilFrontRef backReferenceValue:p.stencilBackRef];
     [render setCullMode:p.cull];[render setTriangleFillMode:p.fill];[render setDepthBias:p.bias slopeScale:p.slope clamp:0];
     for(int i=0;i<32;i++)if(liveBindings[i]){
         [render setVertexBuffer:liveBindings[i] offset:liveOffsets[i] atIndex:i];
         if(i<16)[render setFragmentBuffer:liveBindings[i] offset:liveOffsets[i] atIndex:i];
     }
-    for(int i=0;i<16;i++){
+    for(int i=0;i<32;i++)if(textureBindings[i]){
         [render setVertexTexture:textureBindings[i] atIndex:i];[render setFragmentTexture:textureBindings[i] atIndex:i];
+    }
+    for(int i=0;i<16;i++)if(samplerBindings[i]){
         [render setVertexSamplerState:samplerBindings[i] atIndex:i];[render setFragmentSamplerState:samplerBindings[i] atIndex:i];
     }
     if(livePushConstants.length){
@@ -677,7 +822,10 @@ static bool terrainLiveDraw(){
         [render setFragmentBytes:livePushConstants.bytes length:livePushConstants.length atIndex:30];
     }
     liveSceneRenderer.encoding=nil;
-    if(!terrainFailure.empty())throw AnnealTerrainFailure(terrainFailure);
+    if(!terrainFailure.empty()){
+        if(AnnealPassFusion::bandPass&&currentPipeline.readsExternalDepth)restoreLogicalDepth();
+        throw AnnealTerrainFailure(terrainFailure);
+    }
     terrainLiveDrawn=true;return true;
 }
 
@@ -768,7 +916,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_anneal_client_metal_MetalNative_te
             @"directory_and_history_bytes":@(directory),@"group_pool_bytes":@(groups),
             @"pyramid_allocated_bytes":@(pyramid),
             @"active_engine_buffer_bytes":@(source+linear+remap+bounds+directory+groups),
-            @"vanilla_opaque_payload_bytes":@(liveSections.residentQuads*112u),
+            @"vanilla_opaque_payload_bytes":@(liveSections.residentQuads*128u),
             @"device_allocated_bytes":@(device.currentAllocatedSize),
             @"scope":@"Current engine-owned buffers. Vanilla payload is a lower bound, not arena capacity. Retired resources still held by in-flight commands are included only in device allocation."
         };
@@ -934,7 +1082,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_anneal_client_metal_MetalNative_call
         // for this process only; registerDefaults does not change global/user preferences.
         [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"NSQuitAlwaysKeepsWindows":@NO,@"ApplePersistenceIgnoreState":@YES}];
         if(a)setenv("MTL_DEBUG_LAYER","1",1);device=MTLCreateSystemDefaultDevice();if(!device)throw std::runtime_error("No native Metal device");queue=[device newCommandQueue];return 1;
-    case 1:if(a){id released=CFBridgingRelease((void*)a);(void)released;}return 0;
+    case 1:if(a){annealEvictTexelViews((uintptr_t)a);id released=CFBridgingRelease((void*)a);(void)released;}return 0;
     case 2:{jlong start=metricStart();bufferAllocations++;NSUInteger allocated=((NSUInteger)a+255)&~255ULL;MTLResourceOptions options=MTLResourceStorageModeShared;
         id<MTLBuffer> buffer=[device newBufferWithLength:allocated options:options];if(buffer&&allocated>(NSUInteger)a)memset((char*)buffer.contents+a,0,allocated-a);metricSpan(start,3,4);return retainObject(buffer);}
     case 3:return (jlong)[(id<MTLBuffer>)object(a) contents];
@@ -983,12 +1131,48 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_anneal_client_metal_MetalNative_call
         jlong *p=(jlong*)a;
         if(render)throw std::runtime_error("Nested Metal render pass");
         if(!p||p[0]<0||p[0]>8)throw std::runtime_error("Render pass color attachment count");ensureCommand();
+        auto decodeLoad=[](jlong code)->MTLLoadAction{
+            switch(code&3){case 1:return MTLLoadActionClear;case 2:return MTLLoadActionDontCare;default:return MTLLoadActionLoad;}
+        };
         MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
-        for(int i=0;i<p[0];i++){jlong *x=p+8+6*i;if(!x[0])continue;auto ca=rp.colorAttachments[i];ca.texture=object(x[0]);ca.loadAction=x[1]?MTLLoadActionClear:MTLLoadActionLoad;ca.storeAction=MTLStoreActionStore;ca.clearColor=MTLClearColorMake(dbl(x[2]),dbl(x[3]),dbl(x[4]),dbl(x[5]));}
-        passDepth=p[5]!=0;if(passDepth){rp.depthAttachment.texture=object(p[5]);rp.depthAttachment.loadAction=p[6]?MTLLoadActionClear:MTLLoadActionLoad;rp.depthAttachment.storeAction=MTLStoreActionStore;rp.depthAttachment.clearDepth=dbl(p[7]);}
-        id<MTLTexture> target=rp.depthAttachment.texture;for(int i=0;i<p[0];i++)if(rp.colorAttachments[i].texture)target=rp.colorAttachments[i].texture;
+        bool anyDontCareStore=false;
+        for(int i=0;i<p[0];i++){
+            jlong *x=p+8+6*i;if(!x[0])continue;
+            auto ca=rp.colorAttachments[i];
+            ca.texture=object(x[0]);
+            ca.loadAction=decodeLoad(x[1]);
+            bool dontStore=(x[1]&4)!=0;
+            ca.storeAction=dontStore?MTLStoreActionDontCare:MTLStoreActionStore;
+            anyDontCareStore|=dontStore;
+            ca.clearColor=MTLClearColorMake(dbl(x[2]),dbl(x[3]),dbl(x[4]),dbl(x[5]));
+        }
+        jlong df=p[6];
+        bool noDepthAspect=(df&(1LL<<16))!=0;
+        passDepth=(p[5]!=0)&&!noDepthAspect;
+        passStencil=(p[5]!=0)&&((df&8)!=0);
+        passNoPark=((df&(1LL<<17))!=0)||passStencil;
+        if(passDepth){
+            rp.depthAttachment.texture=object(p[5]);
+            rp.depthAttachment.loadAction=decodeLoad(df);
+            bool dontStore=(df&4)!=0;
+            rp.depthAttachment.storeAction=dontStore?MTLStoreActionDontCare:MTLStoreActionStore;
+            anyDontCareStore|=dontStore;
+            rp.depthAttachment.clearDepth=dbl(p[7]);
+        }
+        if(passStencil){
+            rp.stencilAttachment.texture=object(p[5]);
+            rp.stencilAttachment.loadAction=decodeLoad(df>>4);
+            bool dontStore=(df&64)!=0;
+            rp.stencilAttachment.storeAction=dontStore?MTLStoreActionDontCare:MTLStoreActionStore;
+            anyDontCareStore|=dontStore;
+            rp.stencilAttachment.clearStencil=(uint32_t)((df>>8)&0xFF);
+        }
+        passNoPark|=anyDontCareStore;
+        id<MTLTexture> target=rp.depthAttachment.texture?:rp.stencilAttachment.texture;
+        for(int i=0;i<p[0];i++)if(rp.colorAttachments[i].texture)target=rp.colorAttachments[i].texture;
         passColorFormat0=rp.colorAttachments[0].texture?rp.colorAttachments[0].texture.pixelFormat:MTLPixelFormatInvalid;
         passDepthFormat=passDepth?rp.depthAttachment.texture.pixelFormat:MTLPixelFormatInvalid;
+        passStencilFormat=passStencil?rp.stencilAttachment.texture.pixelFormat:MTLPixelFormatInvalid;
         if(!target)throw std::runtime_error("Render pass has no attachments");passWidth=target.width;passHeight=target.height;
         MTLScissorRect area=annealClipRect(p[3],p[4],p[1],p[2],passWidth,passHeight);
         bool partial=area.x||area.y||area.width!=passWidth||area.height!=passHeight;
@@ -997,31 +1181,46 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_anneal_client_metal_MetalNative_call
             AnnealPassFusion::flush();
             for(int i=0;i<p[0];i++){auto ca=rp.colorAttachments[i];if(ca.texture&&ca.loadAction==MTLLoadActionClear){auto c=ca.clearColor;annealScopedClear(device,command,ca.texture,nil,area,(simd_float4){(float)c.red,(float)c.green,(float)c.blue,(float)c.alpha},0);ca.loadAction=MTLLoadActionLoad;}}
             if(passDepth&&rp.depthAttachment.loadAction==MTLLoadActionClear){annealScopedClear(device,command,nil,rp.depthAttachment.texture,area,(simd_float4){0,0,0,0},rp.depthAttachment.clearDepth);rp.depthAttachment.loadAction=MTLLoadActionLoad;}
+            if(passStencil&&rp.stencilAttachment.loadAction==MTLLoadActionClear){annealScopedClearStencil(device,command,rp.stencilAttachment.texture,area,rp.stencilAttachment.clearStencil);rp.stencilAttachment.loadAction=MTLLoadActionLoad;}
         }
         livePass=rp;liveScissor=area;
+        liveViewport=MTLViewport{0,0,double(passWidth),double(passHeight),0.0,1.0};
         render=AnnealPassFusion::begin(device,rp,area);
         if(!render)render=AnnealGpuStages::render(command,rp,"game-render-pass");
         if(!render)throw std::runtime_error("Failed to begin Metal render pass");
         passDepthFormat=rp.depthAttachment.texture?rp.depthAttachment.texture.pixelFormat:MTLPixelFormatInvalid;
-        [render setViewport:AnnealPassFusion::viewport(passWidth,passHeight)];[render setScissorRect:area];[render setFrontFacingWinding:MTLWindingClockwise];
+        [render setViewport:AnnealPassFusion::viewport(liveViewport)];[render setScissorRect:area];[render setFrontFacingWinding:MTLWindingClockwise];
         return 0;
     }
     case 14:logicalEndPass();return 0;
     case 15:{requireRender();AnnealPipeline *p=object(a);currentPipeline=p;
-        if(passDepth&&AnnealPassFusion::bandPass&&(p.bias!=0||p.slope!=0))restoreLogicalDepth();
+        if(AnnealPassFusion::bandPass&&((passDepth&&(p.bias!=0||p.slope!=0))||(p.readsExternalDepth&&!isNativeTerrainCandidate(p))))restoreLogicalDepth();
 #if ANNEAL_DEVELOPMENT
         int ko=privateArenaKnockout();privateArenaDropDraw=(ko>=1&&ko<=3&&ko==privateArenaPassKind)||
             (ko==5&&privateArenaPassKind!=0)||(ko==4&&[p.name isEqualToString:@"minecraft:pipeline/vignette"]);
 #endif
         AnnealGpuStages::pipeline(render,p.name);
-        [render setRenderPipelineState:livePass.depthAttachment.texture?p.withDepth:p.withoutDepth];
-        [render setDepthStencilState:passDepth?p.depth:p.noDepth];[render setCullMode:p.cull];[render setTriangleFillMode:p.fill];[render setDepthBias:p.bias slopeScale:p.slope clamp:0];primitive=p.primitive;triangleFan=p.triangleFan;
+        id<MTLRenderPipelineState> rps=p.hasFixedDepthFormat?p.withDepth:(livePass.depthAttachment.texture?p.withDepth:p.withoutDepth);
+        [render setRenderPipelineState:rps];
+        [render setDepthStencilState:(passDepth||passStencil)?p.depth:p.noDepth];
+        if(p.hasStencil)[render setStencilFrontReferenceValue:p.stencilFrontRef backReferenceValue:p.stencilBackRef];
+        [render setCullMode:p.cull];[render setTriangleFillMode:p.fill];[render setDepthBias:p.bias slopeScale:p.slope clamp:0];primitive=p.primitive;triangleFan=p.triangleFan;
         return 0;}
     case 16:requireRender();if(a<0||a>=16)throw std::runtime_error("Uniform binding exceeds native table");
         liveBindings[a]=object(b);liveOffsets[a]=c;
         [render setVertexBuffer:object(b) offset:c atIndex:a];[render setFragmentBuffer:object(b) offset:c atIndex:a];return 0;
-    case 17:requireRender();if(a<0||a>=16)throw std::runtime_error("Texture binding exceeds native table");textureBindings[a]=splitFusedAttachmentRead(object(b));samplerBindings[a]=object(c);
-        [render setVertexTexture:textureBindings[a] atIndex:a];[render setVertexSamplerState:object(c) atIndex:a];[render setFragmentTexture:textureBindings[a] atIndex:a];[render setFragmentSamplerState:object(c) atIndex:a];return 0;
+    case 17:{requireRender();if(a<0||a>=32)throw std::runtime_error("Texture binding exceeds native table");
+        id<MTLTexture> tex=splitFusedAttachmentRead(object(b));
+        textureBindings[a]=tex;
+        [render setVertexTexture:tex atIndex:a];[render setFragmentTexture:tex atIndex:a];
+        if(c){
+            jlong sSlot=d>0?(d-1):a;
+            if(sSlot<0||sSlot>=16)throw std::runtime_error("Sampler binding exceeds native table");
+            id<MTLSamplerState> samp=object(c);
+            samplerBindings[sSlot]=samp;
+            [render setVertexSamplerState:samp atIndex:sSlot];[render setFragmentSamplerState:samp atIndex:sSlot];
+        }
+        return 0;}
     case 18:requireRender();if(a<16||a>=32)throw std::runtime_error("Vertex binding exceeds native table");liveBindings[a]=object(b);liveOffsets[a]=c;[render setVertexBuffer:object(b) offset:c atIndex:a];return 0;
     case 19:requireRender();indexBuffer=object(a);indexBytes=b;indexType=b==2?MTLIndexTypeUInt16:MTLIndexTypeUInt32;return 0;
     case 20:requireRender();if(skipArenaDraw())return 0;if(terrainLiveDraw())return 0;metricDraws(1);if(triangleFan)throw std::runtime_error("Indexed triangle fan needs index remapping");if(a&&b)[render drawIndexedPrimitives:primitive indexCount:a indexType:indexType indexBuffer:indexBuffer indexBufferOffset:c*indexBytes instanceCount:b baseVertex:d baseInstance:e];return 0;
@@ -1035,19 +1234,44 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_anneal_client_metal_MetalNative_call
     case 25:{
         auto enc=blitBytes("buffer-copy",e);[enc copyFromBuffer:object(a) sourceOffset:b toBuffer:object(c) destinationOffset:d size:e];[enc endEncoding];
         return 0;}
-    case 26:{jlong *p=(jlong*)a;id<MTLTexture> dst=object(p[0]);NSUInteger rowBytes=p[6]*bytesPerPixel(dst.pixelFormat);NSUInteger aligned=(rowBytes+255)&~255ULL;id<MTLBuffer> src;NSUInteger offset=0,sourceRow=aligned;if(p[9]){src=object(p[9]);offset=p[10];sourceRow=p[8];}else{src=[device newBufferWithLength:aligned*p[7] options:MTLResourceStorageModeShared];for(int y=0;y<p[7];y++)memcpy((char*)src.contents+y*aligned,(char*)p[1]+y*p[8],rowBytes);}auto enc=blitBytes("texture-upload",rowBytes*p[7]);[enc copyFromBuffer:src sourceOffset:offset sourceBytesPerRow:sourceRow sourceBytesPerImage:sourceRow*p[7] sourceSize:MTLSizeMake(p[6],p[7],1) toTexture:dst destinationSlice:p[3] destinationLevel:p[2] destinationOrigin:MTLOriginMake(p[4],p[5],0)];[enc endEncoding];return 0;}
-    case 27:{jlong *p=(jlong*)a;if(AnnealPassFusion::bandsTexture(object(p[0]))){ensureCommand();AnnealPassFusion::materializeBands(device,command);}NSUInteger row=p[6]*p[8],aligned=(row+255)&~255ULL;id<MTLBuffer> temp=[device newBufferWithLength:aligned*p[7] options:MTLResourceStorageModeShared];auto enc=blitBytes("texture-readback",row*p[7]);[enc copyFromTexture:object(p[0]) sourceSlice:0 sourceLevel:p[3] sourceOrigin:MTLOriginMake(p[4],p[5],0) sourceSize:MTLSizeMake(p[6],p[7],1) toBuffer:temp destinationOffset:0 destinationBytesPerRow:aligned destinationBytesPerImage:aligned*p[7]];[enc endEncoding];submit();id<MTLBuffer> dst=object(p[1]);for(int y=0;y<p[7];y++)memcpy((char*)dst.contents+p[2]+y*row,(char*)temp.contents+y*aligned,row);return 0;}
+    case 26:{jlong *p=(jlong*)a;id<MTLTexture> dst=object(p[0]);
+        if(dst.pixelFormat==MTLPixelFormatDepth32Float_Stencil8||dst.pixelFormat==MTLPixelFormatDepth24Unorm_Stencil8)throw std::runtime_error("Combined depth-stencil texture upload is not supported");
+        NSUInteger rowBytes=(NSUInteger)p[6]*bytesPerPixel(dst.pixelFormat);
+        if(p[6]>0&&p[7]>0&&(NSUInteger)p[8]<rowBytes)throw std::runtime_error("Texture upload row stride is smaller than physical pixel width");
+        NSUInteger aligned=(rowBytes+255)&~255ULL;id<MTLBuffer> src;NSUInteger offset=0,sourceRow=aligned;if(p[9]){src=object(p[9]);offset=p[10];sourceRow=p[8];}else{src=[device newBufferWithLength:aligned*p[7] options:MTLResourceStorageModeShared];for(int y=0;y<p[7];y++)memcpy((char*)src.contents+y*aligned,(char*)p[1]+y*p[8],rowBytes);}auto enc=blitBytes("texture-upload",rowBytes*p[7]);[enc copyFromBuffer:src sourceOffset:offset sourceBytesPerRow:sourceRow sourceBytesPerImage:sourceRow*p[7] sourceSize:MTLSizeMake(p[6],p[7],1) toTexture:dst destinationSlice:p[3] destinationLevel:p[2] destinationOrigin:MTLOriginMake(p[4],p[5],0)];[enc endEncoding];return 0;}
+    case 27:{jlong *p=(jlong*)a;id<MTLTexture> srcTex=object(p[0]);
+        if(srcTex.pixelFormat==MTLPixelFormatDepth32Float_Stencil8||srcTex.pixelFormat==MTLPixelFormatDepth24Unorm_Stencil8)throw std::runtime_error("Combined depth-stencil texture readback is not supported");
+        if((NSUInteger)p[8]!=(NSUInteger)bytesPerPixel(srcTex.pixelFormat))throw std::runtime_error("Texture readback pixel width does not match physical format");
+        if(AnnealPassFusion::bandsTexture(srcTex)){ensureCommand();AnnealPassFusion::materializeBands(device,command);}NSUInteger row=(NSUInteger)p[6]*(NSUInteger)p[8],aligned=(row+255)&~255ULL;id<MTLBuffer> temp=[device newBufferWithLength:aligned*p[7] options:MTLResourceStorageModeShared];auto enc=blitBytes("texture-readback",row*p[7]);[enc copyFromTexture:srcTex sourceSlice:0 sourceLevel:p[3] sourceOrigin:MTLOriginMake(p[4],p[5],0) sourceSize:MTLSizeMake(p[6],p[7],1) toBuffer:temp destinationOffset:0 destinationBytesPerRow:aligned destinationBytesPerImage:aligned*p[7]];[enc endEncoding];submit();id<MTLBuffer> dst=object(p[1]);for(int y=0;y<p[7];y++)memcpy((char*)dst.contents+p[2]+y*row,(char*)temp.contents+y*aligned,row);return 0;}
     case 28:{jlong *p=(jlong*)a;if(AnnealPassFusion::bandsTexture(object(p[0]))||AnnealPassFusion::bandsTexture(object(p[1]))){ensureCommand();AnnealPassFusion::materializeBands(device,command);}
         auto enc=blitBytes("texture-copy",p[7]*p[8]*bytesPerPixel([(id<MTLTexture>)object(p[0]) pixelFormat]));[enc copyFromTexture:object(p[0]) sourceSlice:0 sourceLevel:p[2] sourceOrigin:MTLOriginMake(p[5],p[6],0) sourceSize:MTLSizeMake(p[7],p[8],1) toTexture:object(p[1]) destinationSlice:0 destinationLevel:p[2] destinationOrigin:MTLOriginMake(p[3],p[4],0)];[enc endEncoding];return 0;}
-    case 29:{requireRender();MTLPixelFormat fmt=pixel((int)e);MTLTextureDescriptor *td=[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:fmt width:d/bytesPerPixel(fmt) resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];id<MTLTexture> texture=[(id<MTLBuffer>)object(b) newTextureWithDescriptor:td offset:c bytesPerRow:d];if(!texture)throw std::runtime_error("Failed to create native texel buffer view");
+    case 29:{requireRender();if(a<0||a>=32)throw std::runtime_error("Texel buffer binding exceeds native table");
+        MTLPixelFormat fmt=pixel((int)e);
+        AnnealTexelViewKey key{(uintptr_t)b,fmt,(NSUInteger)c,(NSUInteger)d};
+        id<MTLTexture> texture=nil;
+        for(const auto& item:texelViewCache)if(item.first==key){texture=item.second;break;}
+        if(!texture){
+            id<MTLBuffer> buf=(id<MTLBuffer>)object(b);
+            NSUInteger bpp=(NSUInteger)bytesPerPixel(fmt);
+            NSUInteger width=(NSUInteger)d/bpp;
+            NSUInteger align=[device minimumLinearTextureAlignmentForPixelFormat:fmt];
+            NSUInteger rowBytes=align>1?(((NSUInteger)d+align-1)&~(align-1)):(NSUInteger)d;
+            if((NSUInteger)c+rowBytes>buf.length)rowBytes=(NSUInteger)d;
+            MTLTextureDescriptor *td=[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:fmt width:width resourceOptions:buf.resourceOptions usage:MTLTextureUsageShaderRead];
+            texture=[buf newTextureWithDescriptor:td offset:(NSUInteger)c bytesPerRow:rowBytes];
+            if(!texture)throw std::runtime_error("Failed to create native texel buffer view");
+            if(texelViewCache.size()>=128)texelViewCache.erase(texelViewCache.begin());
+            texelViewCache.push_back({key,texture});
+        }
+        textureBindings[a]=texture;
         [render setVertexTexture:texture atIndex:a];[render setFragmentTexture:texture atIndex:a];return 0;}
     case 30:submit();return 0;
-    case 31:previewQueue.reset(true);endPass();submit();
+    case 31:previewQueue.reset(true);endPass();submit();texelViewCache.clear();
 #if ANNEAL_DEVELOPMENT
         if(annealDiagnosticValue("ANNEAL_ARENA_KNOCKOUT"))fprintf(stderr,"ANNEAL_ARENA_KNOCKOUT mode=%d skipped_other=%llu sky=%llu hand=%llu hud=%llu\n",privateArenaKnockout(),(unsigned long long)privateArenaSkipped[0],(unsigned long long)privateArenaSkipped[1],(unsigned long long)privateArenaSkipped[2],(unsigned long long)privateArenaSkipped[3]);
 #endif
         AnnealPassFusion::report();annealReportCompletionFences();
-        AnnealPassFusion::resetBands();AnnealLivePyramid::clearPrograms();liveSections.report();liveSceneRenderer.report();liveSceneRenderer=AnnealLiveSceneRenderer{};liveSections.pages.clear();annealClearBackings();annealClearDepthState=nil;gpuIndexedCommands.clear();occlusion.clear();annealClearPipelines=nil;annealClearLibrary=nil;fprintf(stderr,"Anneal native totals: buffer_allocations=%llu\n",(unsigned long long)bufferAllocations);surfaceBlitPipeline=nil;annealClearLibraries();drawable=nil;layer=nil;lastSubmitted=nil;commandFence=nil;lastSubmittedFence=nil;queue=nil;device=nil;return 0;
+        AnnealPassFusion::resetBands();AnnealLivePyramid::clearPrograms();liveSections.report();liveSceneRenderer.report();liveSceneRenderer=AnnealLiveSceneRenderer{};liveSections.pages.clear();annealClearBackings();annealClearDepthState=nil;annealClearStencilState=nil;gpuIndexedCommands.clear();occlusion.clear();annealClearPipelines=nil;annealClearLibrary=nil;fprintf(stderr,"Anneal native totals: buffer_allocations=%llu\n",(unsigned long long)bufferAllocations);surfaceBlitPipeline=nil;annealClearLibraries();drawable=nil;layer=nil;lastSubmitted=nil;commandFence=nil;lastSubmittedFence=nil;queue=nil;device=nil;return 0;
     case 32:requireRender();if(skipArenaDraw())return 0;metricDraws(c);for(int i=0;i<c;i++)[render drawPrimitives:primitive indirectBuffer:object(a) indirectBufferOffset:b+16*i];return 0;
     case 33:requireRender();if(skipArenaDraw())return 0;if(c>0&&terrainLiveDraw())return 0;metricDraws(c);
         if(currentPipeline.gpuIndexedIcb&&gpuIndexedIcb&&c>0){
@@ -1088,6 +1312,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_anneal_client_metal_MetalNative_call
         metricSpan(start,1,0);
         if(cb.error)fail(cb.error.description);return completed?1:0;
     }
+    case 39:requireRender();liveViewport=MTLViewport{double(a),double(b),double(c),double(d),0.0,1.0};[render setViewport:AnnealPassFusion::viewport(liveViewport)];return 0;
     case 41:submit();deferFences=a!=0;return 0;
     case 44:{
         bool wasLate=lateDrawable;
@@ -1134,6 +1359,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_anneal_client_metal_MetalNative_call
         if(b!=0||(NSUInteger)d!=old.length)memcpy(fresh.contents,old.contents,old.length);
         if(d)memcpy((char*)fresh.contents+b,(const void*)c,(size_t)d);
         jlong handle=retainObject(fresh);
+        annealEvictTexelViews((uintptr_t)a);
         id<MTLBuffer> released=CFBridgingRelease((void*)a);
         annealRetireBacking(released);
         renamedWrites++;
@@ -1207,7 +1433,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_anneal_client_metal_MetalNative_call
     case 280:{
         struct PublishTiming {bool enabled;uint64_t start;~PublishTiming(){liveSections.publishNanos=enabled?uint64_t(cpuNanos())-start:0;}} timing{liveSceneRenderer.cpuTiming,liveSceneRenderer.cpuTiming?uint64_t(cpuNanos()):0};
         if(!a||b<0||b>64||d<0||d>UINT32_MAX)throw std::runtime_error("Native scene batch extent");
-        liveSections.frameNow=uint64_t(c);liveSections.fadeMillis=uint64_t(d);liveSections.sampleNanos=uint64_t(e);
+        liveSections.frameNow=uint64_t(c);liveSections.fadeMillis=uint64_t(d);liveSections.sampleNanos=uint64_t(e);liveSections.extendedColors=f!=0;
         if(b==0)return 0;
         struct EndBlit {id<MTLBlitCommandEncoder> value;~EndBlit(){[value endEncoding];}};
         bool needsCopies=!liveSections.sparseUpdates;

@@ -9,6 +9,7 @@
 struct AnnealClearValues {simd_float4 color;float depth;};
 static NSMutableDictionary<NSString*,id<MTLRenderPipelineState>>* annealClearPipelines;
 static id<MTLDepthStencilState> annealClearDepthState;
+static id<MTLDepthStencilState> annealClearStencilState;
 static id<MTLLibrary> annealClearLibrary;   // compiled once (it used to compile again for every format pair)
 static MTLScissorRect annealClipRect(int64_t x,int64_t y,int64_t width,int64_t height,NSUInteger targetWidth,NSUInteger targetHeight){
     int64_t x0=std::clamp<int64_t>(x,0,targetWidth),y0=std::clamp<int64_t>(y,0,targetHeight);
@@ -58,6 +59,58 @@ static id<MTLDepthStencilState> annealClearDepth(id<MTLDevice> device){
         if(!annealClearDepthState)throw std::runtime_error("Clear depth state creation failed");
     }
     return annealClearDepthState;
+}
+static id<MTLDepthStencilState> annealClearStencil(id<MTLDevice> device){
+    if(!annealClearStencilState){
+        auto stencil=[MTLStencilDescriptor new];
+        stencil.stencilCompareFunction=MTLCompareFunctionAlways;
+        stencil.stencilFailureOperation=MTLStencilOperationReplace;
+        stencil.depthFailureOperation=MTLStencilOperationReplace;
+        stencil.depthStencilPassOperation=MTLStencilOperationReplace;
+        stencil.readMask=0xFF;stencil.writeMask=0xFF;
+        auto state=[MTLDepthStencilDescriptor new];
+        state.depthCompareFunction=MTLCompareFunctionAlways;
+        state.depthWriteEnabled=NO;
+        state.frontFaceStencil=stencil;
+        state.backFaceStencil=stencil;
+        annealClearStencilState=[device newDepthStencilStateWithDescriptor:state];
+        if(!annealClearStencilState)throw std::runtime_error("Clear stencil state creation failed");
+    }
+    return annealClearStencilState;
+}
+static id<MTLRenderPipelineState> annealClearStencilPipeline(id<MTLDevice> device,MTLPixelFormat stencil,NSString* key){
+    id<MTLLibrary> library=annealClearShaders(device);
+    auto descriptor=[MTLRenderPipelineDescriptor new];descriptor.label=@"Anneal scoped stencil clear";
+    descriptor.vertexFunction=[library newFunctionWithName:@"clear_vertex"];
+    descriptor.fragmentFunction=nil;
+    descriptor.stencilAttachmentPixelFormat=stencil;
+    NSError* error=nil;
+    id<MTLRenderPipelineState> pipeline=[device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    if(!pipeline)throw std::runtime_error(error.description.UTF8String);
+    if(!annealClearPipelines)annealClearPipelines=[NSMutableDictionary new];
+    annealClearPipelines[key]=pipeline;
+    return pipeline;
+}
+static void annealScopedClearStencil(id<MTLDevice> device,id<MTLCommandBuffer> command,id<MTLTexture> stencil,
+        MTLScissorRect rect,uint32_t value){
+    if(!stencil)throw std::runtime_error("No stencil clear target");
+    if(rect.width==0||rect.height==0)return;
+    NSString* key=[NSString stringWithFormat:@"stencil/%lu",(unsigned long)stencil.pixelFormat];
+    if(!annealClearPipelines)annealClearPipelines=[NSMutableDictionary new];
+    id<MTLRenderPipelineState> pipeline=annealClearPipelines[key];
+    if(!pipeline)pipeline=annealClearStencilPipeline(device,stencil.pixelFormat,key);
+    auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.stencilAttachment.texture=stencil;
+    pass.stencilAttachment.loadAction=MTLLoadActionLoad;
+    pass.stencilAttachment.storeAction=MTLStoreActionStore;
+    auto encoder=AnnealGpuStages::render(command,pass,"scoped-stencil-clear");
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setDepthStencilState:annealClearStencil(device)];
+    [encoder setStencilReferenceValue:value&0xFFu];
+    [encoder setViewport:(MTLViewport){0,0,(double)stencil.width,(double)stencil.height,0,1}];
+    [encoder setScissorRect:rect];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
 }
 /** Startup: the clear shaders and the pipelines for the game's usual target formats. */
 static void annealScopedClearPrewarm(id<MTLDevice> device){

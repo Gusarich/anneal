@@ -1,13 +1,13 @@
 package dev.anneal.client.metal;
 
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.renderpearl.api.pipeline.BlendFactor;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import java.util.List;
 import java.util.Map;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.ResourceManager;
 
@@ -22,8 +22,8 @@ public final class NoopVignette {
     private static final List<ColorTargetState> TARGET = List.of(new ColorTargetState(
         new BlendFunction(BlendFactor.ZERO, BlendFactor.ONE_MINUS_SRC_COLOR, BlendFactor.ZERO, BlendFactor.ONE)));
     private static final Map<String, String> SOURCES = Map.of(
-        "minecraft:shaders/core/position_tex_color.fsh", "598daa2518ddc018438107cd7e2eb0375b4c083f5c00152662b03c5e0ac8b7ff",
-        "minecraft:shaders/core/position_tex_color.vsh", "98df7a3e71c56e710e3957015c22501524f9cf6a8ce92bbca5f46b901e25ff6d");
+        "minecraft:shaders/core/position_tex_color.fsh", "8b45700fde8fccd1d93e094c71e229201114097ab71eada9e786efbe88da9fa4",
+        "minecraft:shaders/core/position_tex_color.vsh", "e41058a6f020e3dceebea807421d7085ca13e56b07c7d80d66e7f0e41a7ba486");
     private static volatile RenderPipeline preparedPipeline, activePipeline;
     private static long kept, skipped;
     private static int minRgb = 0xffffff, maxRgb;
@@ -45,7 +45,7 @@ public final class NoopVignette {
         activePipeline = null;
         preparedPipeline = null;
         if (!ON) return;
-        RenderPipeline pipeline = RenderPipelines.VIGNETTE;
+        RenderPipeline pipeline = GuiPipeline.VIGNETTE.pipeline();
         if (!compatiblePipeline(pipeline)) return;
         try {
             for (var entry : SOURCES.entrySet()) {
@@ -62,6 +62,10 @@ public final class NoopVignette {
     }
 
     public static void applied() { activePipeline = preparedPipeline; }
+
+    public static boolean skip(int color, GuiPipeline guiPipeline) {
+        return guiPipeline != null && skip(color, guiPipeline.pipeline());
+    }
 
     public static boolean skip(int color, RenderPipeline pipeline) {
         if (!ON || pipeline == null || pipeline != activePipeline) return false;

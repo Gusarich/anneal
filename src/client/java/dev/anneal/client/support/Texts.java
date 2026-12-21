@@ -27,15 +27,34 @@ public final class Texts {
 
     private static Map<String, String> load() {
         var out = new HashMap<String, String>();
+        String json = readFromFabric();
+        if (json == null) json = readFromClasspath();
+        if (json != null) {
+            try {
+                for (var e : JsonParser.parseString(json).getAsJsonObject().entrySet())
+                    out.put(e.getKey(), e.getValue().getAsString());
+            } catch (RuntimeException e) {
+                // keys stand in for the texts; the settings screens use the game's own copy of the same file
+            }
+        }
+        return out;
+    }
+
+    private static String readFromFabric() {
         try {
             var path = FabricLoader.getInstance().getModContainer("anneal")
                 .flatMap(m -> m.findPath("assets/anneal/lang/en_us.json"));
-            if (path.isPresent())
-                for (var e : JsonParser.parseString(Files.readString(path.get(), StandardCharsets.UTF_8)).getAsJsonObject().entrySet())
-                    out.put(e.getKey(), e.getValue().getAsString());
-        } catch (IOException | RuntimeException e) {
-            // keys stand in for the texts; the settings screens use the game's own copy of the same file
+            return path.isPresent() ? Files.readString(path.get(), StandardCharsets.UTF_8) : null;
+        } catch (IOException | RuntimeException | LinkageError e) {
+            return null;
         }
-        return out;
+    }
+
+    private static String readFromClasspath() {
+        try (var stream = Texts.class.getResourceAsStream("/assets/anneal/lang/en_us.json")) {
+            return stream == null ? null : new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
     }
 }

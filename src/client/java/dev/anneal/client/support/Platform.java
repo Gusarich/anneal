@@ -12,7 +12,7 @@ import java.util.regex.Pattern;
 /**
  * The Mac this game runs on: operating system, chip, memory and cores. Read once, before any mixin applies, so it uses
  * no Minecraft classes. Every value comes from the JVM or {@code sysctl}; nothing is guessed from a model list except
- * the GPU family, which follows from the chip generation (M1 = Apple 7, M2 = Apple 8, M3 and M4 = Apple 9, M5 = Apple 10).
+ * the GPU family, which follows from the chip generation (M1 = Apple 7, M2 = Apple 8, M3/M4/A18 Pro = Apple 9, M5 = Apple 10).
  *
  * <p>Testing: {@code anneal-simulate-hardware.json} in the game directory overrides any of {@code os}, {@code arch},
  * {@code os_version}, {@code chip}, {@code memory_gb}, {@code cpu_cores}, {@code rosetta}. A simulated
@@ -22,6 +22,8 @@ public final class Platform {
     /** The oldest macOS the native library is built for (build.gradle buildMetal, -mmacosx-version-min). */
     public static final int MIN_MACOS_MAJOR = 15;
     public static final String MIN_MACOS = "15.0";
+    private static final Pattern M_CHIP = Pattern.compile("\\bM(\\d+)\\s*(Pro|Max|Ultra)?", Pattern.CASE_INSENSITIVE);
+    private static final Pattern A_CHIP = Pattern.compile("\\bA(\\d+)\\s*(Pro|Max|Ultra|Bionic)?", Pattern.CASE_INSENSITIVE);
 
     public record Info(String os, String arch, String osVersion, int osMajor, int osMinor, boolean rosetta,
                        String chip, int chipGeneration, String chipTier, String model, long memoryBytes,
@@ -31,13 +33,33 @@ public final class Platform {
         public int memoryGb() { return (int) Math.round(memoryBytes / (double) (1L << 30)); }
         /** Metal GPU family name for the chip generation ("Apple 7" for M1 ...), or "unknown". */
         public String gpuFamily() {
-            return switch (chipGeneration) {
-                case 1 -> "Apple 7";
-                case 2 -> "Apple 8";
-                case 3, 4 -> "Apple 9";
-                case 5 -> "Apple 10";
-                default -> chipGeneration > 5 ? "Apple 10 or newer" : "unknown";
-            };
+            if (chipGeneration > 0) {
+                return switch (chipGeneration) {
+                    case 1 -> "Apple 7";
+                    case 2 -> "Apple 8";
+                    case 3, 4 -> "Apple 9";
+                    case 5 -> "Apple 10";
+                    default -> "Apple 10 or newer";
+                };
+            }
+            if (chip != null) {
+                Matcher a = A_CHIP.matcher(chip);
+                if (a.find()) {
+                    try {
+                        int gen = Integer.parseInt(a.group(1));
+                        return switch (gen) {
+                            case 14 -> "Apple 7";
+                            case 15, 16 -> "Apple 8";
+                            case 17, 18 -> "Apple 9";
+                            case 19 -> "Apple 10";
+                            default -> gen > 19 ? "Apple 10 or newer" : "unknown";
+                        };
+                    } catch (NumberFormatException ignored) {
+                        return "unknown";
+                    }
+                }
+            }
+            return "unknown";
         }
         /** Total physical CPU cores, independent of the number or names of core classes. */
         public String summary() {
@@ -110,12 +132,19 @@ public final class Platform {
         }
         int[] version = version(osVersion);
         if (chip == null || chip.isBlank()) chip = mac ? "unknown Mac" : arch;
-        Matcher m = Pattern.compile("\\bM(\\d+)\\s*(Pro|Max|Ultra)?", Pattern.CASE_INSENSITIVE).matcher(chip);
+        Matcher m = M_CHIP.matcher(chip);
         int generation = 0;
         String tier = "";
         if (m.find()) {
-            generation = Integer.parseInt(m.group(1));
+            try {
+                generation = Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {
+                generation = 0;
+            }
             tier = m.group(2) == null ? "" : m.group(2);
+        } else {
+            Matcher a = A_CHIP.matcher(chip);
+            if (a.find() && a.group(2) != null) tier = a.group(2);
         }
         return new Info(os, arch, osVersion, version[0], version[1], rosetta, chip.trim(), generation, tier,
             model == null ? "" : model.trim(), memory, cores, simulated);

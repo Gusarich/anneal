@@ -4,7 +4,7 @@ import dev.anneal.client.config.FeatureCatalog;
 import dev.anneal.client.support.AnnealMode;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.resources.Identifier;
 
 /**
@@ -46,6 +46,6 @@ public final class Brand {
 
     /** The mark, 16x16 GUI px (one pixel per grid cell; its ink is centred in the sprite). */
     public static void mark(GuiGraphicsExtractor g, Palette p, int x, int y) {
-        g.blitSprite(RenderPipelines.GUI_TEXTURED, p.mark, x, y, 16, 16);
+        g.blitSprite(GuiPipeline.TEXTURED, p.mark, x, y, 16, 16);
     }
 }

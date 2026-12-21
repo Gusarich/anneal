@@ -3,6 +3,7 @@ package dev.anneal.client.metal;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.*;
 import com.mojang.renderpearl.api.pipeline.*;
+import net.minecraft.client.renderer.BindGroupLayouts;
 import net.minecraft.client.renderer.chunk.*;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureManager;
@@ -25,8 +26,9 @@ public final class FastTerrainPreparer {
     static int[] vertexSizes(){
         int[] v=VERTEX_SIZES;
         if(v==null){
+            int texelBytes=BindGroupLayouts.TERRAIN_VERTEX_TEXEL_FORMAT.blockSize();
             v=new int[LAYERS.length];
-            for(var layer:LAYERS)v[layer.ordinal()]=layer.pipeline(false).getVertexFormatBinding(0).getVertexSize();
+            Arrays.fill(v,texelBytes);
             VERTEX_SIZES=v;
         }
         return v;
@@ -319,10 +321,11 @@ public final class FastTerrainPreparer {
         generation++;active.clear();grouping.clear();lastOrdered=null;
         if(generation%TerrainGroups.SWEEP_FRAMES==0)registry.sweep(generation);
         var memory=RenderSystem.getDevice().createCommandEncoder().transientMemory();
-        var instances=memory.allocateGpuMapped(Math.max(16L,visible.size()*16L),16,GpuBuffer.USAGE_VERTEX);
+        var instances=memory.allocateGpuMapped(Math.max(24L,visible.size()*24L),16,GpuBuffer.USAGE_VERTEX);
         long instanceAddress=MemoryUtil.memAddress(instances.data());
         int instanceCount=0,totalDraws=1,largestIndexCount=6;
-        int vertexSize=vertexSizes()[ChunkSectionLayer.TRANSLUCENT.ordinal()];
+        int texelBytes=BindGroupLayouts.TERRAIN_VERTEX_TEXEL_FORMAT.blockSize();
+        int faceTexels=ChunkSectionLayer.TRANSLUCENT.vertexBufferFaceSize()/texelBytes;
         long now=Util.getMillis();
         try {
             if(dispatcher!=null){
@@ -338,26 +341,30 @@ public final class FastTerrainPreparer {
                         var type=draw.hasCustomIndexBuffer()?draw.indexType():null;
                         if(type==null)largestIndexCount=Math.max(largestIndexCount,draw.indexCount());
                         int instance=instanceCount++;
-                        long at=instanceAddress+instance*16L;
+                        long at=instanceAddress+instance*24L;
                         var origin=section.getRenderOrigin();
+                        int startTexel=Math.toIntExact(Long.divideUnsigned(slice.vertexBufferOffset(),texelBytes));
+                        int bakedTexel=startTexel+(draw.indexCount()/6)*faceTexels;
                         MemoryUtil.memPutInt(at,origin.getX());
                         MemoryUtil.memPutInt(at+4,origin.getY());
                         MemoryUtil.memPutInt(at+8,origin.getZ());
                         MemoryUtil.memPutFloat(at+12,section.getVisibility(now,fadeMillis));
+                        MemoryUtil.memPutInt(at+16,startTexel);
+                        MemoryUtil.memPutInt(at+20,bakedTexel);
                         Group key=registry.lookup(slice.vertexBuffer(),indices,type,ChunkSectionLayer.TRANSLUCENT);
                         if(!translucentStep(key,draw.indexCount(),
                                 type==null?0:Math.toIntExact(slice.indexBufferOffset()/type.bytes),
-                                Math.toIntExact(slice.vertexBufferOffset()/vertexSize),instance,orderedTransparency))
+                                0,instance,orderedTransparency))
                             throw new IllegalStateException("Native terrain translucent grouping rejected");
                         totalDraws++;
                     }
                 }finally{dispatcher.unlock();}
             }
-            if(instanceCount==0)MemoryUtil.memSet(instanceAddress,0,16);
+            if(instanceCount==0)MemoryUtil.memSet(instanceAddress,0,24);
         }finally{instances.close();grouping.clear();}
         var commands=memory.allocateGpuMapped(totalDraws*20L,4,GpuBuffer.USAGE_INDIRECT_PARAMETERS);
-        var dummy=memory.allocateGpuMapped(112,4,GpuBuffer.USAGE_VERTEX);
-        MemoryUtil.memSet(MemoryUtil.memAddress(dummy.data()),0,112);dummy.close();
+        var dummy=memory.allocateGpuMapped(160,16,GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER);
+        MemoryUtil.memSet(MemoryUtil.memAddress(dummy.data()),0,160);dummy.close();
         long address=MemoryUtil.memAddress(commands.data());
         MemoryUtil.memPutInt(address,6);MemoryUtil.memPutInt(address+4,1);
         MemoryUtil.memPutInt(address+8,0);MemoryUtil.memPutInt(address+12,0);MemoryUtil.memPutInt(address+16,0);
@@ -373,7 +380,7 @@ public final class FastTerrainPreparer {
             offset=group.emit(orderedTransparency,address,offset,allocation,translucent);
         }
         commands.close();
-        var atlas=textures.getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+        var atlas=textures.getTexture(TextureAtlas.LOCATION_BLOCKS).textureView();
         var terrain=RenderSystem.getDynamicUniforms().writeTerrainTransform(view,atlas.getWidth(0),atlas.getHeight(0));
         RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(largestIndexCount);
         return new ChunkSectionsToRender.DrawIndirect(terrain,groups,largestIndexCount,instances.slice());
@@ -626,7 +633,7 @@ public final class FastTerrainPreparer {
         }
         commandAllocation.close();
         var sections=instanceAllocation.slice();
-        var atlas=textures.getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+        var atlas=textures.getTexture(TextureAtlas.LOCATION_BLOCKS).textureView();
         var terrain=RenderSystem.getDynamicUniforms().writeTerrainTransform(view,atlas.getWidth(0),atlas.getHeight(0));
         if(largestIndexCount>0)RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(largestIndexCount);
         var prepared=new ChunkSectionsToRender.DrawIndirect(terrain,groups,largestIndexCount,sections);

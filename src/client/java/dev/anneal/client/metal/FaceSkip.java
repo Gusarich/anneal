@@ -66,15 +66,11 @@ public final class FaceSkip {
     // ---------------------------------------------------------------------------------------
     // Classification hook (compile worker)
 
-    /** Classifies one finished SOLID/CUTOUT layer mesh, or returns null when ineligible. */
+    /** Classifies one finished SOLID/CUTOUT layer mesh, or returns null when ineligible.
+     * Minecraft 26.4.1 packs terrain sections into compressed SectionBufferBuilder face + BakedQuad tables
+     * rather than 28-byte unpacked vertices, and player builds never enable FaceSkip. */
     public static FaceSkipMesh classify(MeshData mesh){
-        if(!enabled||mesh==null||mesh.indexBuffer()!=null)return null;
-        var state=mesh.drawState();
-        if(state.primitiveTopology()!=PrimitiveTopology.QUADS||state.format().getVertexSize()!=FaceSkipGeometry.VERTEX_BYTES)return null;
-        if(state.indexCount()!=state.vertexCount()/4*6)return null;
-        ByteBuffer vertices=mesh.vertexBuffer();
-        if(vertices==null||!vertices.isDirect()||vertices.remaining()<(long)state.vertexCount()*FaceSkipGeometry.VERTEX_BYTES)return null;
-        return FaceSkipGeometry.classify(MemoryUtil.memAddress(vertices),state.vertexCount());
+        return null;
     }
 
     /** Called when the owning mesh closes, from any thread. */

@@ -15,6 +15,7 @@ final class MetalSurface implements GpuSurfaceBackend {
         boolean off=MetalNative.call(MetalNative.CONFIGURE,config.width(),config.height(),requested?1:0,0,0,0)==1;
         VsyncPolicy.configured(requested,off);
     }
+    public boolean isDXGI(){return false;}
     public boolean isSuboptimal(){return false;}
     public void acquireNextTexture(){MetalNative.call(MetalNative.ACQUIRE);}
     public void blitFromTexture(CommandEncoderBackend encoder,GpuTextureView view){

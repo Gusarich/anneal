@@ -24,8 +24,9 @@ float4 filterOriginal(texture2d<float> atlas,sampler state,float2 uv,float2 pixe
 
 float alpha(Interpolants in,texture2d<float> atlas,sampler state,
  constant EngineGlobals& g,constant EngineTerrain& terrain,constant EngineFog& fog){
+ (void)fog;
  float4 color=filterOriginal(atlas,state,in.uv,1.0f/float2(terrain.textureSize),in.du,in.dv,g.rgss==1)*in.color;
- color=mix(fog.color*float4(1,1,1,color.w),color,float4(in.visibility));return color.w;
+ return color.w;
 }
 }
 float feedbackGuardAlpha(float value,Interpolants in,texture2d<float> atlas,sampler state,

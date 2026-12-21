@@ -13,11 +13,12 @@ void liveSetColor(thread LiveVertex& out,float4 color){out.colorRGB=LiveRGB(colo
 }
 float4 liveGetColor(LiveVertex in){return float4(float3(in.colorRGB),in.colorAlpha);}
 struct LivePrimitive {uint unused;};
-float3 livePosition(device const uint* v,uint corner){return as_type<float3>(uint3(v[corner*7u],v[corner*7u+1u],v[corner*7u+2u]));}
+float3 livePosition(device const uint* v,uint corner){return as_type<float3>(uint3(v[corner*8u],v[corner*8u+1u],v[corner*8u+2u]));}
 
-// Preserve vanilla light-map sampling and its FP32 result.
-float4 liveLight(texture2d<float> light,sampler state,int2 uv){
- return light.sample(state,fast::clamp(float2(uv)/256.0f+0.03125f,float2(0.03125f),float2(0.96875f)),level(0));
+// Preserve vanilla 26.4.1 light-map sampling (/ 255.0f) and its FP32 result.
+float4 liveLight(texture2d<float> light,sampler state,uint lm){
+ float2 uv=float2(lm&255u,(lm>>8u)&255u)/255.0f;
+ return light.sample(state,fast::clamp(uv+0.03125f,float2(0.03125f),float2(0.96875f)),level(0));
 }
 
 kernel void live_prepare_view(constant float4x4& projection[[buffer(1)]],constant EngineTerrain& terrain[[buffer(2)]],device LiveView& out[[buffer(7)]]){
@@ -159,30 +160,26 @@ float4 liveRewrittenFilter(texture2d<float> atlas,sampler state,float2 uv,float2
 float4 liveFilter(texture2d<float> atlas,sampler state,float2 uv,float2 pixelSize,float2 du,float2 dv,bool rgss){
  return liveRewrittenFilter(atlas,state,uv,pixelSize,du,dv,rgss);
 }
-float4 liveColorWithGradients(LiveVertex in,texture2d<float> atlas,sampler state,constant EngineGlobals& g,constant EngineTerrain& terrain,constant EngineFog& fog,float2 du,float2 dv){
- Interpolants a={};a.uv=in.uv;a.du=du;a.dv=dv;a.color=liveGetColor(in);a.spherical=in.spherical;a.cylindrical=in.cylindrical;a.visibility=in.visibility;
- float4 sample=liveFilter(atlas,state,in.uv,1.0f/float2(terrain.textureSize),du,dv,g.rgss==1);
- return shadeOriginal(a,sample,fog);
-}
-float4 liveColor(LiveVertex in,texture2d<float> atlas,sampler state,constant EngineGlobals& g,constant EngineTerrain& terrain,constant EngineFog& fog){
- return liveColorWithGradients(in,atlas,state,g,terrain,fog,dfdx(in.uv),dfdy(in.uv));
-}
 using LiveTerrainColor=float4;
 LiveTerrainColor liveTerrainResult(float4 color,LiveVertex in){return color;}
-fragment LiveTerrainColor live_solid(LiveVertex in[[stage_in]],constant EngineGlobals& g[[buffer(0)]],constant EngineTerrain& terrain[[buffer(2)]],constant EngineFog& fog[[buffer(3)]],texture2d<float> atlas[[texture(5)]],sampler state[[sampler(5)]]){
- return liveTerrainResult(liveColor(in,atlas,state,g,terrain,fog),in);
+fragment LiveTerrainColor live_solid(LiveVertex in[[stage_in]],constant EngineGlobals& g[[buffer(0)]],constant EngineTerrain& terrain[[buffer(2)]],constant EngineFog& fog[[buffer(3)]],constant float& depthDecode[[buffer(4)]],texture2d<float> atlas[[texture(5)]],sampler state[[sampler(5)]],texture2d<float> skyTex[[texture(6)]],texture2d<float> cloudsTex[[texture(7)]],texture2d<float> cloudsDepthTex[[texture(8)]]){
+ float2 du=dfdx(in.uv),dv=dfdy(in.uv);
+ Interpolants a={in.uv,du,dv,liveGetColor(in),in.spherical,in.cylindrical,in.visibility};
+ float4 color=liveFilter(atlas,state,in.uv,1.0f/float2(terrain.textureSize),du,dv,g.rgss==1)*a.color;
+ return liveTerrainResult(shadeOriginal(a,color,fog,in.position,depthDecode,skyTex,cloudsTex,cloudsDepthTex),in);
 }
-fragment LiveTerrainColor live_cutout(LiveVertex in[[stage_in]],constant EngineGlobals& g[[buffer(0)]],constant EngineTerrain& terrain[[buffer(2)]],constant EngineFog& fog[[buffer(3)]],texture2d<float> atlas[[texture(5)]],sampler state[[sampler(5)]]){
+fragment LiveTerrainColor live_cutout(LiveVertex in[[stage_in]],constant EngineGlobals& g[[buffer(0)]],constant EngineTerrain& terrain[[buffer(2)]],constant EngineFog& fog[[buffer(3)]],constant float& depthDecode[[buffer(4)]],texture2d<float> atlas[[texture(5)]],sampler state[[sampler(5)]],texture2d<float> skyTex[[texture(6)]],texture2d<float> cloudsTex[[texture(7)]],texture2d<float> cloudsDepthTex[[texture(8)]]){
  // Derivatives are evaluated before any early rejection, including helper lanes.
  float2 cutoutDu=dfdx(in.uv),cutoutDv=dfdy(in.uv);
- float4 color=liveColorWithGradients(in,atlas,state,g,terrain,fog,cutoutDu,cutoutDv);
-#ifdef ANNEAL_LIVE_FAST_FRAGMENT
  Interpolants a={in.uv,cutoutDu,cutoutDv,liveGetColor(in),in.spherical,in.cylindrical,in.visibility};
+ float4 color=liveFilter(atlas,state,in.uv,1.0f/float2(terrain.textureSize),cutoutDu,cutoutDv,g.rgss==1)*a.color;
+#ifdef ANNEAL_LIVE_FAST_FRAGMENT
  if(feedbackGuardAlpha(color.a,a,atlas,state,g,terrain,fog)<0.5f)discard_fragment();
 #else
  if(color.a<0.5f)discard_fragment();
 #endif
- return liveTerrainResult(color,in);}
+ return liveTerrainResult(shadeOriginal(a,color,fog,in.position,depthDecode,skyTex,cloudsTex,cloudsDepthTex),in);
+}
 
 // One SIMD lane tests one bounds record. A workgroup packs up to 32 jobs.
 constant uint LIVE_MESH_QUADS=ANNEAL_LIVE_MESH_QUADS;
@@ -261,12 +258,15 @@ struct LivePackedPayload {uint count,records;uint jobs[32],ends[32];
  }
  jobId=simd_shuffle(jobId,(lane&31u)&~3u);localQuad=simd_shuffle(localQuad,(lane&31u)&~3u);if(quad>=count)return;
  LiveJob job=jobs[jobId];uint pageQuad=0u;if(c==0u)pageQuad=livePackedQuad(job,localQuad);pageQuad=simd_shuffle(pageQuad,(lane&31u)&~3u);
- device const uint* v=reinterpret_cast<device const uint*>(job.vertices)+pageQuad*28u;
+ device const uint* v=reinterpret_cast<device const uint*>(job.vertices)+pageQuad*32u;
  float3 p=(livePosition(v,c)+float3(job.origin.xyz-int3(g.camera)))+float3(g.offset);
  LiveVertex out;out.position=view.vp*float4(p,1);out.position.y=-out.position.y;
- out.uv=as_type<float2>(uint2(v[c*7u+4u],v[c*7u+5u]));
- uint rgba=v[c*7u+3u],lm=v[c*7u+6u];int2 lightUV=int2(short(lm&65535u),short(lm>>16u));
- liveSetColor(out,(float4(rgba&255u,(rgba>>8u)&255u,(rgba>>16u)&255u,rgba>>24u)/255.0f)*liveLight(light,state,lightUV));
+ out.uv=as_type<float2>(uint2(v[c*8u+4u],v[c*8u+5u]));
+ uint colorPacked=v[c*8u+3u],lmB=v[c*8u+6u],cornerPacked=v[c*8u+7u];
+ float4 faceColor=float4(colorPacked&255u,(colorPacked>>8u)&255u,(colorPacked>>16u)&255u,(colorPacked>>24u)&255u)/255.0f;
+ float brightness=float((lmB>>16u)&255u)/255.0f;
+ float4 cornerColor=float4(cornerPacked&255u,(cornerPacked>>8u)&255u,(cornerPacked>>16u)&255u,(cornerPacked>>24u)&255u)/255.0f;
+ liveSetColor(out,float4(faceColor.yzw*brightness,faceColor.x)*cornerColor*liveLight(light,state,lmB&0xFFFFu));
  out.spherical=length(p);out.cylindrical=fast::max(length(p.xz),abs(p.y));uint elapsed=frame.x-job.span.z;
  float visibility=frame.y==0u||elapsed>=frame.y?1.0f:float(elapsed)/float(frame.y);
  out.visibility=mix(1.0f,visibility,fast::clamp((out.spherical-16.0f)/16.0f,0.0f,1.0f));
@@ -281,37 +281,51 @@ struct LivePackedPayload {uint count,records;uint jobs[32],ends[32];
 constant uint LIVE_CLUSTER_QUADS=ANNEAL_LIVE_CLUSTER_QUADS;
 constant uint LIVE_SPATIAL_DIM=16u>>ANNEAL_LIVE_SPATIAL_SHIFT;
 constant uint LIVE_SPATIAL_BUCKETS=7u*LIVE_SPATIAL_DIM*LIVE_SPATIAL_DIM*LIVE_SPATIAL_DIM;
-struct LiveSpatialJob {ulong vertices,bounds,faces;uint quads,capacity;};
+struct LiveSpatialJob {ulong vertices,bounds,faces;uint quads,capacity,bakedQuads,extendedColors;};
 struct LiveSpatialBounds {float4 lo,hi;uint4 metadata,history;};
-uint liveSpatialBucket(device const uint* v){
- float3 p0=livePosition(v,0u),p1=livePosition(v,1u),p2=livePosition(v,2u),p3=livePosition(v,3u);
- float3 n0=cross(p1-p0,p2-p0),n1=cross(p3-p2,p0-p2);uint direction=6u;
+inline float3 liveUnpackBasePos(int packed){
+ return float3((packed&0xFF)-7,((packed>>8)&0xFF)-7,((packed>>16)&0xFF)-7)/15.0f;
+}
+inline void liveDecodeQuadPositions(device const uint* raw,uint quads,uint bakedQuads,uint q,thread float3 p[4]){
+ device const uint* face=raw+q*8u;
+ float3 base=liveUnpackBasePos(int(face[0]));
+ uint bIdx=min(face[5],bakedQuads-1u);
+ device const uint* baked=raw+quads*8u+bIdx*32u;
+ for(uint c=0u;c<4u;c++){
+  device const uint* bc=baked+c*8u;
+  p[c]=base+as_type<float3>(uint3(bc[0],bc[1],bc[2]));
+ }
+}
+uint liveSpatialBucket(device const uint* raw,uint quads,uint bakedQuads,uint q){
+ float3 p[4];
+ liveDecodeQuadPositions(raw,quads,bakedQuads,q,p);
+ float3 n0=cross(p[1]-p[0],p[2]-p[0]),n1=cross(p[3]-p[2],p[0]-p[2]);uint direction=6u;
  for(uint axis=0u;axis<3u;axis++){
   uint a=(axis+1u)%3u,b=(axis+2u)%3u;
   if(n0[a]==0.0f&&n0[b]==0.0f&&n1[a]==0.0f&&n1[b]==0.0f&&((n0[axis]>0.0f&&n1[axis]>0.0f)||(n0[axis]<0.0f&&n1[axis]<0.0f))){
    direction=axis*2u+uint(n0[axis]<0.0f);break;
   }
  }
- int3 cell=clamp(int3(floor((p0+p1+p2+p3)*(1.0f/float(4u<<ANNEAL_LIVE_SPATIAL_SHIFT)))),int3(0),int3(LIVE_SPATIAL_DIM-1u));
+ int3 cell=clamp(int3(floor((p[0]+p[1]+p[2]+p[3])*(1.0f/float(4u<<ANNEAL_LIVE_SPATIAL_SHIFT)))),int3(0),int3(LIVE_SPATIAL_DIM-1u));
  return uint(cell.x+int(LIVE_SPATIAL_DIM)*cell.y+int(LIVE_SPATIAL_DIM*LIVE_SPATIAL_DIM)*cell.z)*7u+direction;
 }
 kernel void live_build_spatial(device const LiveSpatialJob* jobs[[buffer(0)]],uint lane[[thread_index_in_threadgroup]],uint3 group[[threadgroup_position_in_grid]]){
- LiveSpatialJob job=jobs[group.x];device const uint* vertices=reinterpret_cast<device const uint*>(job.vertices);
+ LiveSpatialJob job=jobs[group.x];device const uint* raw=reinterpret_cast<device const uint*>(job.vertices);
  device uint* faces=reinterpret_cast<device uint*>(job.faces);device LiveSpatialBounds* bounds=reinterpret_cast<device LiveSpatialBounds*>(job.bounds);
  threadgroup atomic_uint counts[LIVE_SPATIAL_BUCKETS],cursor[LIVE_SPATIAL_BUCKETS];threadgroup uint starts[LIVE_SPATIAL_BUCKETS],clusterStarts[LIVE_SPATIAL_BUCKETS],totalClusters;
  for(uint b=lane;b<LIVE_SPATIAL_BUCKETS;b+=256u){atomic_store_explicit(counts+b,0u,memory_order_relaxed);atomic_store_explicit(cursor+b,0u,memory_order_relaxed);}
  for(uint c=lane;c<job.capacity;c+=256u){bounds[c].lo=float4(0);bounds[c].hi=float4(0);bounds[c].metadata=uint4(0,0,0,6);bounds[c].history=uint4(0);}
  threadgroup_barrier(mem_flags::mem_threadgroup);
- for(uint q=lane;q<job.quads;q+=256u){uint b=liveSpatialBucket(vertices+q*28u);atomic_fetch_add_explicit(counts+b,1u,memory_order_relaxed);}
+ for(uint q=lane;q<job.quads;q+=256u){uint b=liveSpatialBucket(raw,job.quads,job.bakedQuads,q);atomic_fetch_add_explicit(counts+b,1u,memory_order_relaxed);}
  threadgroup_barrier(mem_flags::mem_threadgroup);
  if(lane==0u){uint face=0u,cluster=0u;for(uint b=0u;b<LIVE_SPATIAL_BUCKETS;b++){uint n=atomic_load_explicit(counts+b,memory_order_relaxed);starts[b]=face;clusterStarts[b]=cluster;face+=n;cluster+=(n+LIVE_CLUSTER_QUADS-1u)/LIVE_CLUSTER_QUADS;}totalClusters=cluster;}
  threadgroup_barrier(mem_flags::mem_threadgroup);
- for(uint q=lane;q<job.quads;q+=256u){uint b=liveSpatialBucket(vertices+q*28u);uint at=atomic_fetch_add_explicit(cursor+b,1u,memory_order_relaxed);faces[starts[b]+at]=q;}
+ for(uint q=lane;q<job.quads;q+=256u){uint b=liveSpatialBucket(raw,job.quads,job.bakedQuads,q);uint at=atomic_fetch_add_explicit(cursor+b,1u,memory_order_relaxed);faces[starts[b]+at]=q;}
  threadgroup_barrier(mem_flags::mem_threadgroup|mem_flags::mem_device);
  for(uint b=lane;b<LIVE_SPATIAL_BUCKETS;b+=256u){
   uint n=atomic_load_explicit(counts+b,memory_order_relaxed),start=starts[b],cluster=clusterStarts[b];
   for(uint base=0u;base<n;base+=LIVE_CLUSTER_QUADS){uint count=min(LIVE_CLUSTER_QUADS,n-base);float3 lo=INFINITY,hi=-INFINITY;
-   for(uint i=0u;i<count;i++){device const uint* v=vertices+faces[start+base+i]*28u;for(uint c=0u;c<4u;c++){float3 p=livePosition(v,c);lo=min(lo,p);hi=max(hi,p);}}
+   for(uint i=0u;i<count;i++){float3 p[4];liveDecodeQuadPositions(raw,job.quads,job.bakedQuads,faces[start+base+i],p);for(uint c=0u;c<4u;c++){lo=min(lo,p[c]);hi=max(hi,p[c]);}}
    uint index=cluster+base/LIVE_CLUSTER_QUADS;
    bounds[index].lo=float4(lo,0);bounds[index].hi=float4(hi,0);bounds[index].metadata=uint4(as_type<uint2>(job.faces+ulong(start+base)*4ul),count,b%7u);bounds[index].history=uint4(0);
   }
@@ -324,9 +338,32 @@ kernel void live_build_spatial(device const LiveSpatialJob* jobs[[buffer(0)]],ui
  threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
  ulong offset=(ulong(job.quads)*4ul+15ul)&~15ul;
  device uint* ordered=reinterpret_cast<device uint*>(job.faces+offset);
- for(uint word=lane;word<job.quads*28u;word+=256u){
-  uint q=word/28u,component=word%28u;
-  ordered[word]=vertices[faces[q]*28u+component];
+ for(uint dstQ=lane;dstQ<job.quads;dstQ+=256u){
+  uint srcQ=faces[dstQ];
+  device const uint* face=raw+srcQ*8u;
+  float3 base=liveUnpackBasePos(int(face[0]));
+  uint faceColorPacked=job.extendedColors!=0u?face[1]:((face[1]&0xFFFFFF00u)|0xFFu);
+  uint brightnessPacked=face[2];
+  uint light01=face[3],light23=face[4];
+  uint bIdx=min(face[5],job.bakedQuads-1u);
+  device const uint* baked=raw+job.quads*8u+bIdx*32u;
+  device uint* dst=ordered+dstQ*32u;
+  for(uint c=0u;c<4u;c++){
+   device const uint* bc=baked+c*8u;
+   float3 pos=base+as_type<float3>(uint3(bc[0],bc[1],bc[2]));
+   uint3 posBits=as_type<uint3>(pos);
+   uint b_c=(brightnessPacked>>(8u*c))&0xFFu;
+   uint lightWord=(c>=2u)?light23:light01;
+   uint light_c=(lightWord>>(16u*(c&1u)))&0xFFFFu;
+   dst[c*8u+0u]=posBits.x;
+   dst[c*8u+1u]=posBits.y;
+   dst[c*8u+2u]=posBits.z;
+   dst[c*8u+3u]=faceColorPacked;
+   dst[c*8u+4u]=bc[3];
+   dst[c*8u+5u]=bc[4];
+   dst[c*8u+6u]=light_c|(b_c<<16u);
+   dst[c*8u+7u]=job.extendedColors!=0u?bc[5]:0xFFFFFFFFu;
+  }
  }
 }
 
@@ -355,7 +392,7 @@ kernel void live_build_directory(device LiveJob* pages[[buffer(0)]],device LiveJ
   LiveJob j=page;j.bounds+=ulong(c)*64ul;
   ulong faceBase=page.vertices-((ulong(page.span.x)*4ul+15ul)&~15ul);
   ulong firstFace=as_type<ulong>(bounds[c].metadata.xy);
-  j.vertices=page.vertices+((firstFace-faceBase)/4ul)*112ul;
+  j.vertices=page.vertices+((firstFace-faceBase)/4ul)*128ul;
   j.span.x=c;j.span.y=32u;output[base+c]=j;
  }
 }

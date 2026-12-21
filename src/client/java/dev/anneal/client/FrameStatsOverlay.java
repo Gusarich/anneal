@@ -11,7 +11,6 @@ import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 
@@ -179,7 +178,7 @@ public final class FrameStatsOverlay {
         dev.anneal.client.play.DisplayPathGuard.setEnabled(launchAllowed&&enabled&&!"off".equals(mode));
     }
 
-    public static void extract(GuiGraphicsExtractor graphics,DeltaTracker delta){
+    public static void extract(GuiGraphicsExtractor graphics){
         String[] shown=lines;
         if(!enabled||"off".equals(mode)||shown.length==0)return;
         var minecraft=Minecraft.getInstance();
